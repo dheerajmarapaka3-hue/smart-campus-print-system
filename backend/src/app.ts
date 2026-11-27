@@ -40,6 +40,10 @@ export function createApp(db: DbClient, env: EnvConfig, storageProvider: Storage
     .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
+  if (process.env.RAILWAY_PUBLIC_DOMAIN) {
+    allowedOrigins.push(`https://${process.env.RAILWAY_PUBLIC_DOMAIN.trim()}`);
+  }
+
   app.use(
     cors({
       origin: (origin, cb) => {
@@ -146,11 +150,14 @@ export function createApp(db: DbClient, env: EnvConfig, storageProvider: Storage
 
   const frontendDist = path.resolve(process.cwd(), '../frontend/dist');
   if (env.nodeEnv === 'production' && fs.existsSync(frontendDist)) {
+    console.log(`Serving production frontend bundle from ${frontendDist}`);
     app.use(express.static(frontendDist));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api')) return next();
       res.sendFile(path.join(frontendDist, 'index.html'));
     });
+  } else if (env.nodeEnv === 'production') {
+    console.warn(`Production frontend bundle not found at ${frontendDist}`);
   }
 
   app.use('/api', notFoundHandler);

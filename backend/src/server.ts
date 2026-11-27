@@ -32,8 +32,10 @@ async function bootstrap() {
   }, 15 * 60 * 1000);
   maintenanceInterval.unref();
 
-  app.listen(env.port, () => {
-    console.log(`HITAM Smart Campus Print API running on port ${env.port}`);
+  app.listen(env.port, '0.0.0.0', () => {
+    console.log(
+      `HITAM Smart Campus Print API listening on http://0.0.0.0:${env.port} (process.env.PORT=${process.env.PORT ?? 'unset'})`
+    );
     console.log(
       `Env: ${env.nodeEnv} | DB: ${db.dialect.toUpperCase()} | Storage: ${storageProvider.kind.toUpperCase()} | Payment: ${env.paymentGateway.toUpperCase()}`
     );

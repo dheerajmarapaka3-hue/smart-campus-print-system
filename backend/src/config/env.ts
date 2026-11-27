@@ -70,14 +70,27 @@ export function loadEnv(): EnvConfig {
     ? false
     : (process.env.SEED_DEMO_ACCOUNTS ?? 'true').toLowerCase() === 'true';
 
+  const databaseUrl = (process.env.DATABASE_URL ?? '').trim();
+  const rawDbSsl = process.env.DATABASE_SSL?.trim().toLowerCase();
+  const isInternalDb =
+    databaseUrl.includes('.railway.internal') ||
+    databaseUrl.includes('localhost') ||
+    databaseUrl.includes('127.0.0.1') ||
+    databaseUrl.includes('sslmode=disable');
+  const databaseSsl =
+    rawDbSsl === 'true' ? true : rawDbSsl === 'false' ? false : !isInternalDb;
+
+  const parsedPort = Number(process.env.PORT || 4000);
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 4000;
+
   return {
-    port: Number(process.env.PORT ?? 4000),
+    port,
     nodeEnv,
     frontendOrigin: process.env.FRONTEND_ORIGIN ?? 'http://localhost:5173',
     jwtSecret: rawJwtSecret || crypto.randomBytes(32).toString('hex'),
     jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? '7d',
-    databaseUrl: (process.env.DATABASE_URL ?? '').trim(),
-    databaseSsl: (process.env.DATABASE_SSL ?? 'true').toLowerCase() !== 'false',
+    databaseUrl,
+    databaseSsl,
     databasePath: path.resolve(cwd, process.env.DATABASE_PATH ?? './data/campus_print.db'),
     storageRoot: path.resolve(cwd, process.env.STORAGE_ROOT ?? './storage/private'),
     s3Bucket: (process.env.S3_BUCKET ?? '').trim(),
