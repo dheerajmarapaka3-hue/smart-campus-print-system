@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../db/database.js';
 import type { EnvConfig } from '../config/env.js';
 import { AppError } from './errorHandler.js';
 
@@ -40,8 +40,8 @@ export function signAuthToken(user: { id: number; email: string; role: UserRole 
   );
 }
 
-export function createAuthMiddleware(db: DatabaseSync, env: EnvConfig) {
-  function authenticateToken(token: string): AuthUser {
+export function createAuthMiddleware(db: DbClient, env: EnvConfig) {
+  async function authenticateToken(token: string): Promise<AuthUser> {
     let payload: jwt.JwtPayload;
     try {
       payload = jwt.verify(token, env.jwtSecret) as jwt.JwtPayload;
@@ -54,11 +54,14 @@ export function createAuthMiddleware(db: DatabaseSync, env: EnvConfig) {
       throw new AppError(401, 'Malformed authentication token');
     }
 
-    const row = db
-      .prepare('SELECT id, email, role, is_active FROM users WHERE id = ?')
-      .get(userId) as { id: number; email: string; role: UserRole; is_active: number } | undefined;
+    const row = await db.queryOne<{
+      id: number;
+      email: string;
+      role: UserRole;
+      is_active: number;
+    }>('SELECT id, email, role, is_active FROM users WHERE id = ?', [userId]);
 
-    if (!row || row.is_active !== 1) {
+    if (!row || Number(row.is_active) !== 1) {
       throw new AppError(401, 'Account not found or disabled');
     }
 
@@ -70,18 +73,20 @@ export function createAuthMiddleware(db: DatabaseSync, env: EnvConfig) {
     };
 
     if (row.role === 'student') {
-      const profile = db
-        .prepare('SELECT full_name, campus_id FROM student_profiles WHERE user_id = ?')
-        .get(row.id) as { full_name: string; campus_id: number } | undefined;
+      const profile = await db.queryOne<{ full_name: string; campus_id: number }>(
+        'SELECT full_name, campus_id FROM student_profiles WHERE user_id = ?',
+        [row.id]
+      );
       if (profile) {
         authUser.fullName = profile.full_name;
         authUser.campusId = profile.campus_id;
       }
     } else if (row.role === 'shopkeeper') {
-      const sk = db
-        .prepare('SELECT full_name, shop_id, is_active FROM shopkeepers WHERE user_id = ?')
-        .get(row.id) as { full_name: string; shop_id: number; is_active: number } | undefined;
-      if (!sk || sk.is_active !== 1) {
+      const sk = await db.queryOne<{ full_name: string; shop_id: number; is_active: number }>(
+        'SELECT full_name, shop_id, is_active FROM shopkeepers WHERE user_id = ?',
+        [row.id]
+      );
+      if (!sk || Number(sk.is_active) !== 1) {
         throw new AppError(403, 'Shopkeeper assignment is inactive');
       }
       authUser.fullName = sk.full_name;
@@ -99,7 +104,6 @@ export function createAuthMiddleware(db: DatabaseSync, env: EnvConfig) {
     if (header && header.startsWith('Bearer ')) {
       token = header.slice(7).trim();
     } else if (typeof req.query.token === 'string' && req.path === '/stream') {
-      // EventSource cannot attach custom Authorization headers cleanly in browsers
       token = req.query.token;
     }
 
@@ -107,12 +111,12 @@ export function createAuthMiddleware(db: DatabaseSync, env: EnvConfig) {
       return next(new AppError(401, 'Authentication required'));
     }
 
-    try {
-      req.user = authenticateToken(token);
-      next();
-    } catch (error) {
-      next(error);
-    }
+    authenticateToken(token)
+      .then((user) => {
+        req.user = user;
+        next();
+      })
+      .catch(next);
   }
 
   function requireRole(...allowedRoles: UserRole[]) {
@@ -129,4 +133,3 @@ export function createAuthMiddleware(db: DatabaseSync, env: EnvConfig) {
 
   return { requireAuth, requireRole, authenticateToken };
 }
-

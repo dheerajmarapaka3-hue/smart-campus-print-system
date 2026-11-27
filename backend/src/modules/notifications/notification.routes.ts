@@ -1,9 +1,9 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../../db/database.js';
 import type { NotificationService } from './notification.service.js';
 
 export function createNotificationRouter(
-  db: DatabaseSync,
+  db: DbClient,
   notifications: NotificationService,
   requireAuth: ReturnType<typeof import('../../middleware/auth.js').createAuthMiddleware>['requireAuth']
 ): Router {
@@ -39,37 +39,52 @@ export function createNotificationRouter(
     });
   });
 
-  router.get('/', requireAuth, (req, res) => {
-    const items = db
-      .prepare(`
+  router.get('/', requireAuth, async (req, res, next) => {
+    try {
+      const items = await db.queryAll(
+        `
         SELECT id, order_id, type, title, message, is_read, created_at
         FROM notifications
         WHERE user_id = ?
         ORDER BY created_at DESC, id DESC
         LIMIT 50
-      `)
-      .all(req.user!.id);
+      `,
+        [req.user!.id]
+      );
 
-    const unread = db
-      .prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND is_read = 0')
-      .get(req.user!.id) as { count: number };
+      const unread = await db.queryOne<{ count: number }>(
+        'SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND is_read = 0',
+        [req.user!.id]
+      );
 
-    res.json({ notifications: items, unreadCount: unread.count });
+      res.json({ notifications: items, unreadCount: Number(unread?.count ?? 0) });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.post('/:id/read', requireAuth, (req, res) => {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(
-      Number(req.params.id),
-      req.user!.id
-    );
-    res.json({ ok: true });
+  router.post('/:id/read', requireAuth, async (req, res, next) => {
+    try {
+      await db.execute('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [
+        Number(req.params.id),
+        req.user!.id,
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.post('/read-all', requireAuth, (req, res) => {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0').run(req.user!.id);
-    res.json({ ok: true });
+  router.post('/read-all', requireAuth, async (req, res, next) => {
+    try {
+      await db.execute('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0', [
+        req.user!.id,
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;
 }
-

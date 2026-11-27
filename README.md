@@ -32,5 +32,5 @@ cd backend && npm test
 cd ../frontend && npm test
 ```
 
-> **Note on Rates & Credentials:** Initial shop rates are explicitly marked as configurable placeholders until actual HITAM Xerox shop rates are collected. Payment runs in Sandbox Test Mode until Razorpay Test/Live API keys are configured in `.env`.
+> **Pricing & Payment Mode:** Standard configured rates are **₹3 per printed page** and **₹40 per bound document** (optional), editable by the shopkeeper. Payments run in signed **Sandbox Test Mode** until Razorpay keys are configured in `.env`. Supports SQLite locally or **PostgreSQL (`DATABASE_URL`)** + **Private S3/R2 Object Storage (`S3_BUCKET`)** in cloud production.
 

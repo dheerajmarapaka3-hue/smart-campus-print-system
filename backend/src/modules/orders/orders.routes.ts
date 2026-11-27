@@ -1,12 +1,10 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import type { DatabaseSync } from 'node:sqlite';
-import type { EnvConfig } from '../../config/env.js';
+import type { DbClient } from '../../db/database.js';
+import type { StorageProvider } from '../../storage/storageProvider.js';
 import { AppError } from '../../middleware/errorHandler.js';
-import { withTransaction } from '../../db/database.js';
 import { getFileCategory } from '../uploads/fileAnalyzer.js';
 import { calculateFilePrintPrice, validateLiveShopAvailability } from './pricing.js';
 import { assertValidTransition, type OrderStatus } from './stateMachine.js';
@@ -21,9 +19,13 @@ const itemConfigSchema = z.object({
   paperSize: z.string().min(1).max(30),
   pageRange: z.string().trim().max(80).default('all'),
   bindingType: z.string().min(1).max(30).default('none'),
-  slidesPerSheet: z.number().int().refine((v) => [1, 2, 4, 6, 9].includes(v), {
-    message: 'Slides per sheet must be 1, 2, 4, 6, or 9',
-  }).default(1),
+  slidesPerSheet: z
+    .number()
+    .int()
+    .refine((v) => [1, 2, 4, 6, 9].includes(v), {
+      message: 'Slides per sheet must be 1, 2, 4, 6, or 9',
+    })
+    .default(1),
   photoOption: z.enum(['standard', 'photo_paper']).default('standard'),
   fileNotes: z.string().trim().max(300).optional(),
 });
@@ -63,7 +65,11 @@ const reviewOrderSchema = z.discriminatedUnion('decision', [
   }),
   z.object({
     decision: z.literal('reject'),
-    rejectionReason: z.string().trim().min(5, 'Please provide a clear rejection reason for the student').max(500),
+    rejectionReason: z
+      .string()
+      .trim()
+      .min(5, 'Please provide a clear rejection reason for the student')
+      .max(500),
   }),
 ]);
 
@@ -74,71 +80,79 @@ const transitionStatusSchema = z.object({
 });
 
 export function createOrdersRouter(
-  db: DatabaseSync,
-  env: EnvConfig,
+  db: DbClient,
+  storageProvider: StorageProvider,
   notifications: NotificationService,
   requireAuth: ReturnType<typeof import('../../middleware/auth.js').createAuthMiddleware>['requireAuth'],
   requireRole: ReturnType<typeof import('../../middleware/auth.js').createAuthMiddleware>['requireRole']
 ): { studentOrdersRouter: Router; shopkeeperOrdersRouter: Router } {
   const studentOrdersRouter = Router();
 
-  studentOrdersRouter.post('/estimate', requireAuth, requireRole('student'), (req, res, next) => {
+  studentOrdersRouter.post('/estimate', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const data = estimateSchema.parse(req.body);
-      const shop = db.prepare('SELECT id FROM shops WHERE id = ? AND is_active = 1').get(data.shopId);
+      const shop = await db.queryOne('SELECT id FROM shops WHERE id = ? AND is_active = 1', [data.shopId]);
       if (!shop) throw new AppError(404, 'Shop not found');
 
       let totalPaise = 0;
-      const breakdown = data.items.map((item) => {
-        const staged = db
-          .prepare('SELECT * FROM staged_uploads WHERE id = ? AND student_id = ?')
-          .get(item.stagedUploadId, req.user!.id) as Record<string, unknown> | undefined;
+      let totalPrintedPages = 0;
+      let totalBindings = 0;
+      const breakdown = [];
+
+      for (const item of data.items) {
+        const staged = await db.queryOne<Record<string, unknown>>(
+          'SELECT * FROM staged_uploads WHERE id = ? AND student_id = ?',
+          [item.stagedUploadId, req.user!.id]
+        );
         if (!staged) {
           throw new AppError(404, `Uploaded file #${item.stagedUploadId} was not found or expired`);
         }
 
         const cat = getFileCategory(String(staged.file_extension));
         const pages = Number(staged.detected_pages_or_slides ?? 1);
-        const calc = calculateFilePrintPrice(db, data.shopId, pages, cat, item);
+        const calc = await calculateFilePrintPrice(db, data.shopId, pages, cat, item);
         totalPaise += calc.itemTotalPaise;
+        totalPrintedPages += calc.totalPrintedPages;
+        totalBindings += calc.bindingCount;
 
-        return {
+        breakdown.push({
           stagedUploadId: item.stagedUploadId,
           ...calc,
-        };
-      });
+        });
+      }
 
-      res.json({ estimatedTotalPaise: totalPaise, breakdown });
+      res.json({ estimatedTotalPaise: totalPaise, totalPrintedPages, totalBindings, breakdown });
     } catch (err) {
       next(err);
     }
   });
 
-  studentOrdersRouter.post('/', requireAuth, requireRole('student'), (req, res, next) => {
+  studentOrdersRouter.post('/', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const data = createOrderSchema.parse(req.body);
 
-      // Idempotency check prevents duplicate orders on lagging double-clicks
-      const duplicateOrder = db
-        .prepare('SELECT id, order_number, status FROM orders WHERE student_id = ? AND idempotency_key = ?')
-        .get(req.user!.id, data.idempotencyKey) as { id: number; order_number: string; status: string } | undefined;
+      const duplicateOrder = await db.queryOne<{ id: number; order_number: string; status: string }>(
+        'SELECT id, order_number, status FROM orders WHERE student_id = ? AND idempotency_key = ?',
+        [req.user!.id, data.idempotencyKey]
+      );
       if (duplicateOrder) {
-        const full = loadFullOrder(db, duplicateOrder.id);
+        const full = await loadFullOrder(db, duplicateOrder.id);
         res.status(200).json({ order: full, deduplicated: true });
         return;
       }
 
-      const settings = db
-        .prepare('SELECT max_files_per_order FROM platform_settings WHERE id = 1')
-        .get() as { max_files_per_order: number } | undefined;
-      const maxFiles = settings?.max_files_per_order ?? 20;
+      const settings = await db.queryOne<{ max_files_per_order: number }>(
+        'SELECT max_files_per_order FROM platform_settings WHERE id = 1'
+      );
+      const maxFiles = Number(settings?.max_files_per_order ?? 20);
       if (data.items.length > maxFiles) {
         throw new AppError(400, `Maximum ${maxFiles} files allowed per order`);
       }
 
-      const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND is_active = 1').get(data.shopId) as
-        | Record<string, unknown>
-        | undefined;
+      const shop = await db.queryOne<Record<string, unknown>>(
+        'SELECT * FROM shops WHERE id = ? AND is_active = 1',
+        [data.shopId]
+      );
       if (!shop) throw new AppError(404, 'Selected shop was not found');
 
       if (shop.operational_status === 'paused') {
@@ -156,7 +170,6 @@ export function createOrdersRouter(
         );
       }
 
-      // Check for duplicate stagedUploadId inside same payload
       const seenUploadIds = new Set<number>();
       for (const item of data.items) {
         if (seenUploadIds.has(item.stagedUploadId)) {
@@ -165,168 +178,173 @@ export function createOrdersRouter(
         seenUploadIds.add(item.stagedUploadId);
       }
 
-      const orderId = withTransaction(db, () => {
+      const pendingMoves: Array<{ oldKey: string; newKey: string; mimeType: string }> = [];
+
+      const created = await db.transaction(async (tx) => {
         const stagedFiles: Array<{
           staged: Record<string, unknown>;
           item: z.infer<typeof itemConfigSchema>;
-          calc: ReturnType<typeof calculateFilePrintPrice>;
+          calc: Awaited<ReturnType<typeof calculateFilePrintPrice>>;
         }> = [];
 
         let estimatedTotalPaise = 0;
 
         for (const item of data.items) {
-          const staged = db
-            .prepare("SELECT * FROM staged_uploads WHERE id = ? AND student_id = ? AND expires_at > datetime('now')")
-            .get(item.stagedUploadId, req.user!.id) as Record<string, unknown> | undefined;
+          const staged = await tx.queryOne<Record<string, unknown>>(
+            "SELECT * FROM staged_uploads WHERE id = ? AND student_id = ? AND expires_at > datetime('now')",
+            [item.stagedUploadId, req.user!.id]
+          );
 
           if (!staged) {
             throw new AppError(400, `Uploaded file #${item.stagedUploadId} expired or does not exist`);
           }
 
-          // Live availability check right at submission prevents mid-form race conditions
-          validateLiveShopAvailability(db, data.shopId, item);
+          await validateLiveShopAvailability(tx, data.shopId, item);
 
           const cat = getFileCategory(String(staged.file_extension));
           const detectedPages = Number(staged.detected_pages_or_slides ?? 1);
-          const calc = calculateFilePrintPrice(db, data.shopId, detectedPages, cat, item);
+          const calc = await calculateFilePrintPrice(tx, data.shopId, detectedPages, cat, item);
           estimatedTotalPaise += calc.itemTotalPaise;
 
           stagedFiles.push({ staged, item, calc });
         }
 
         const tempOrderNum = `TMP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-        const orderInsert = db
-          .prepare(`
-            INSERT INTO orders (
-              order_number, student_id, shop_id, status, estimated_total_paise,
-              student_notes, deadline_note, idempotency_key
-            ) VALUES (?, ?, ?, 'pending_review', ?, ?, ?, ?)
-          `)
-          .run(
+        const newOrderId = await tx.insert(
+          `
+          INSERT INTO orders (
+            order_number, student_id, shop_id, status, estimated_total_paise,
+            student_notes, deadline_note, idempotency_key
+          ) VALUES (?, ?, ?, 'pending_review', ?, ?, ?, ?)
+        `,
+          [
             tempOrderNum,
             req.user!.id,
             data.shopId,
             estimatedTotalPaise,
             data.studentNotes ?? null,
             data.deadlineNote ?? null,
-            data.idempotencyKey
-          );
+            data.idempotencyKey,
+          ]
+        );
 
-        const newOrderId = Number(orderInsert.lastInsertRowid);
         const humanOrderNumber = `HTM-${1000 + newOrderId}`;
-        db.prepare('UPDATE orders SET order_number = ? WHERE id = ?').run(humanOrderNumber, newOrderId);
-
-        const orderStorageDir = path.join(env.storageRoot, 'orders', String(newOrderId));
-        fs.mkdirSync(orderStorageDir, { recursive: true });
+        await tx.execute('UPDATE orders SET order_number = ? WHERE id = ?', [humanOrderNumber, newOrderId]);
 
         for (const { staged, item, calc } of stagedFiles) {
-          const oldAbs = path.resolve(env.storageRoot, String(staged.storage_key));
-          const fileNameOnly = path.basename(String(staged.storage_key));
+          const fileNameOnly = path.posix.basename(String(staged.storage_key));
           const newRelKey = path.posix.join('orders', String(newOrderId), fileNameOnly);
-          const newAbs = path.join(orderStorageDir, fileNameOnly);
+          pendingMoves.push({
+            oldKey: String(staged.storage_key),
+            newKey: newRelKey,
+            mimeType: String(staged.mime_type),
+          });
 
-          if (oldAbs.startsWith(env.storageRoot) && fs.existsSync(oldAbs)) {
-            fs.renameSync(oldAbs, newAbs);
-          }
-
-          let newConvertedKey: string | null = null;
-          if (staged.converted_pdf_key) {
-            newConvertedKey = String(staged.converted_pdf_key);
-          }
-
-          const fileInsert = db
-            .prepare(`
-              INSERT INTO order_files (
-                order_id, original_filename, file_extension, mime_type, file_size_bytes,
-                sha256_hash, storage_key, converted_pdf_key, preview_json,
-                detected_pages_or_slides, analysis_status, analysis_note
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `)
-            .run(
+          const orderFileId = await tx.insert(
+            `
+            INSERT INTO order_files (
+              order_id, original_filename, file_extension, mime_type, file_size_bytes,
+              sha256_hash, storage_key, converted_pdf_key, preview_json,
+              detected_pages_or_slides, analysis_status, analysis_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+            [
               newOrderId,
               staged.original_filename as string,
               staged.file_extension as string,
               staged.mime_type as string,
-              staged.file_size_bytes as number,
+              Number(staged.file_size_bytes),
               staged.sha256_hash as string,
               newRelKey,
-              newConvertedKey,
+              (staged.converted_pdf_key as string | null) ?? null,
               (staged.preview_json as string | null) ?? null,
               (staged.detected_pages_or_slides as number | null) ?? null,
               staged.analysis_status as string,
-              (staged.analysis_note as string | null) ?? null
-            );
+              (staged.analysis_note as string | null) ?? null,
+            ]
+          );
 
-          const orderFileId = Number(fileInsert.lastInsertRowid);
           const snapshot = {
             ...item,
             pricing: calc,
             capturedAt: new Date().toISOString(),
           };
 
-          db.prepare(`
+          await tx.execute(
+            `
             INSERT INTO print_configurations (
               order_file_id, color_mode, print_sides, copies, paper_size, page_range,
               binding_type, slides_per_sheet, photo_option, file_notes,
               estimated_unit_paise, estimated_binding_paise, estimated_item_total_paise,
               config_snapshot_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            orderFileId,
-            item.colorMode,
-            item.printSides,
-            item.copies,
-            item.paperSize,
-            item.pageRange,
-            item.bindingType,
-            item.slidesPerSheet,
-            item.photoOption,
-            item.fileNotes ?? null,
-            calc.unitPagePaise,
-            calc.bindingPaisePerCopy,
-            calc.itemTotalPaise,
-            JSON.stringify(snapshot)
+          `,
+            [
+              orderFileId,
+              item.colorMode,
+              item.printSides,
+              item.copies,
+              item.paperSize,
+              item.pageRange,
+              item.bindingType,
+              item.slidesPerSheet,
+              item.photoOption,
+              item.fileNotes ?? null,
+              calc.unitPagePaise,
+              calc.bindingPaisePerCopy,
+              calc.itemTotalPaise,
+              JSON.stringify(snapshot),
+            ]
           );
 
-          db.prepare('DELETE FROM staged_uploads WHERE id = ?').run(staged.id as number);
+          await tx.execute('DELETE FROM staged_uploads WHERE id = ?', [Number(staged.id)]);
         }
 
-        db.prepare(`
+        await tx.execute(
+          `
           INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
           VALUES (?, NULL, 'pending_review', ?, 'Order submitted by student')
-        `).run(newOrderId, req.user!.id);
+        `,
+          [newOrderId, req.user!.id]
+        );
 
         return { newOrderId, humanOrderNumber, estimatedTotalPaise };
       });
 
-      notifications.notifyUser({
+      // Move binary files inside private storage provider after DB transaction succeeds
+      for (const mv of pendingMoves) {
+        await storageProvider.moveObject(mv.oldKey, mv.newKey, mv.mimeType);
+      }
+
+      await notifications.notifyUser({
         userId: req.user!.id,
-        orderId: orderId.newOrderId,
+        orderId: created.newOrderId,
         type: 'order_submitted',
-        title: `Order ${orderId.humanOrderNumber} Submitted`,
+        title: `Order ${created.humanOrderNumber} Submitted`,
         message: 'Your print order has been sent to the shopkeeper for file inspection and final price confirmation.',
       });
 
-      notifications.notifyShopkeepers({
+      await notifications.notifyShopkeepers({
         shopId: data.shopId,
-        orderId: orderId.newOrderId,
+        orderId: created.newOrderId,
         type: 'new_order',
-        title: `New Order ${orderId.humanOrderNumber}`,
+        title: `New Order ${created.humanOrderNumber}`,
         message: `${req.user!.fullName} submitted ${data.items.length} file(s) — Est. ₹${(
-          orderId.estimatedTotalPaise / 100
+          created.estimatedTotalPaise / 100
         ).toFixed(2)}.`,
       });
 
-      const order = loadFullOrder(db, orderId.newOrderId);
+      const order = await loadFullOrder(db, created.newOrderId);
       res.status(201).json({ order });
     } catch (err) {
       next(err);
     }
   });
 
-  studentOrdersRouter.get('/', requireAuth, requireRole('student'), (req, res) => {
-    const rows = db
-      .prepare(`
+  studentOrdersRouter.get('/', requireAuth, requireRole('student'), async (req, res, next) => {
+    try {
+      const rows = await db.queryAll(
+        `
         SELECT o.*, s.name AS shop_name,
                (SELECT COUNT(*) FROM order_files f WHERE f.order_id = o.id) AS file_count,
                (SELECT COALESCE(SUM(COALESCE(f.verified_pages_or_slides, f.detected_pages_or_slides, 1) * pc.copies), 0)
@@ -336,16 +354,20 @@ export function createOrdersRouter(
         JOIN shops s ON s.id = o.shop_id
         WHERE o.student_id = ?
         ORDER BY o.created_at DESC, o.id DESC
-      `)
-      .all(req.user!.id);
+      `,
+        [req.user!.id]
+      );
 
-    res.json({ orders: rows });
+      res.json({ orders: rows });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  studentOrdersRouter.get('/:orderId', requireAuth, requireRole('student'), (req, res, next) => {
+  studentOrdersRouter.get('/:orderId', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
-      const order = loadFullOrder(db, orderId);
+      const order = await loadFullOrder(db, orderId);
       if (Number(order.student_id) !== req.user!.id) {
         throw new AppError(403, 'You do not have permission to view this order');
       }
@@ -355,10 +377,10 @@ export function createOrdersRouter(
     }
   });
 
-  studentOrdersRouter.post('/:orderId/cancel', requireAuth, requireRole('student'), (req, res, next) => {
+  studentOrdersRouter.post('/:orderId/cancel', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (Number(order.student_id) !== req.user!.id) {
         throw new AppError(403, 'You can only cancel your own orders');
@@ -373,16 +395,21 @@ export function createOrdersRouter(
         );
       }
 
-      withTransaction(db, () => {
+      await db.transaction(async (tx) => {
         assertValidTransition(currentStatus, 'cancelled');
-        db.prepare("UPDATE orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?").run(orderId);
-        db.prepare(`
+        await tx.execute("UPDATE orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?", [
+          orderId,
+        ]);
+        await tx.execute(
+          `
           INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
           VALUES (?, ?, 'cancelled', ?, 'Cancelled by student before payment')
-        `).run(orderId, currentStatus, req.user!.id);
+        `,
+          [orderId, currentStatus, req.user!.id]
+        );
       });
 
-      notifications.notifyShopkeepers({
+      await notifications.notifyShopkeepers({
         shopId: Number(order.shop_id),
         orderId,
         type: 'order_cancelled',
@@ -390,16 +417,16 @@ export function createOrdersRouter(
         message: `${req.user!.fullName} cancelled order before payment.`,
       });
 
-      res.json({ order: loadFullOrder(db, orderId) });
+      res.json({ order: await loadFullOrder(db, orderId) });
     } catch (err) {
       next(err);
     }
   });
 
-  studentOrdersRouter.post('/:orderId/clone', requireAuth, requireRole('student'), (req, res, next) => {
+  studentOrdersRouter.post('/:orderId/clone', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
-      const order = loadFullOrder(db, orderId);
+      const order = await loadFullOrder(db, orderId);
       if (Number(order.student_id) !== req.user!.id) {
         throw new AppError(403, 'You can only reorder your own orders');
       }
@@ -407,56 +434,52 @@ export function createOrdersRouter(
       const clonedItems: Array<Record<string, unknown>> = [];
       const warnings: string[] = [];
 
-      const services = db
-        .prepare('SELECT category, option_key, is_available, display_name FROM shop_services WHERE shop_id = ?')
-        .all(Number(order.shop_id)) as Array<{
+      const services = await db.queryAll<{
         category: string;
         option_key: string;
         is_available: number;
-        display_name: string;
-      }>;
+      }>('SELECT category, option_key, is_available FROM shop_services WHERE shop_id = ?', [
+        Number(order.shop_id),
+      ]);
 
       const isAvail = (cat: string, key: string) =>
-        services.find((s) => s.category === cat && s.option_key === key)?.is_available === 1;
-
-      const stagedDir = path.join(env.storageRoot, 'staged');
-      fs.mkdirSync(stagedDir, { recursive: true });
+        Number(services.find((s) => s.category === cat && s.option_key === key)?.is_available) === 1;
 
       const files = (order.files as Array<Record<string, unknown>>) ?? [];
       for (const file of files) {
-        const srcAbs = path.resolve(env.storageRoot, String(file.storage_key));
-        if (file.files_purged_at || !fs.existsSync(srcAbs)) {
+        const srcKey = String(file.storage_key);
+        if (file.files_purged_at || !(await storageProvider.exists(srcKey))) {
           warnings.push(`"${String(file.original_filename)}" was deleted after retention expiry — please re-upload it.`);
           continue;
         }
 
         const newName = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}.${String(file.file_extension)}`;
-        const destAbs = path.join(stagedDir, newName);
-        fs.copyFileSync(srcAbs, destAbs);
-        const destRel = path.posix.join('staged', newName);
+        const destKey = path.posix.join('staged', newName);
+        await storageProvider.copyObject(srcKey, destKey, String(file.mime_type));
 
-        const insertStaged = db
-          .prepare(`
-            INSERT INTO staged_uploads (
-              student_id, original_filename, file_extension, mime_type, file_size_bytes,
-              sha256_hash, storage_key, converted_pdf_key, detected_pages_or_slides,
-              analysis_status, analysis_note, preview_json, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))
-          `)
-          .run(
+        const stagedId = await db.insert(
+          `
+          INSERT INTO staged_uploads (
+            student_id, original_filename, file_extension, mime_type, file_size_bytes,
+            sha256_hash, storage_key, converted_pdf_key, detected_pages_or_slides,
+            analysis_status, analysis_note, preview_json, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))
+        `,
+          [
             req.user!.id,
             file.original_filename as string,
             file.file_extension as string,
             file.mime_type as string,
-            file.file_size_bytes as number,
-            file.sha256_hash as string,
-            destRel,
+            Number(file.file_size_bytes),
+            String(file.sha256_hash ?? ''),
+            destKey,
             (file.converted_pdf_key as string | null) ?? null,
             (file.detected_pages_or_slides as number | null) ?? null,
             file.analysis_status as string,
             (file.analysis_note as string | null) ?? null,
-            file.previewData ? JSON.stringify(file.previewData) : null
-          );
+            file.previewData ? JSON.stringify(file.previewData) : null,
+          ]
+        );
 
         const config = file.config as Record<string, unknown>;
         if (!isAvail('color_mode', String(config.color_mode))) {
@@ -468,7 +491,7 @@ export function createOrdersRouter(
 
         clonedItems.push({
           upload: {
-            id: Number(insertStaged.lastInsertRowid),
+            id: stagedId,
             originalFilename: file.original_filename,
             extension: file.file_extension,
             category: getFileCategory(String(file.file_extension)),
@@ -509,57 +532,60 @@ export function createOrdersRouter(
   const shopkeeperOrdersRouter = Router();
   shopkeeperOrdersRouter.use(requireAuth, requireRole('shopkeeper'));
 
-  shopkeeperOrdersRouter.get('/', (req, res) => {
-    const shopId = req.user!.shopId!;
-    const statusFilter = typeof req.query.status === 'string' ? req.query.status : '';
-    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  shopkeeperOrdersRouter.get('/', async (req, res, next) => {
+    try {
+      const shopId = req.user!.shopId!;
+      const statusFilter = typeof req.query.status === 'string' ? req.query.status : '';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
 
-    let query = `
-      SELECT o.*, sp.full_name AS student_name, sp.roll_number, sp.phone AS student_phone,
-             u.email AS student_email, lu.email AS locked_by_email,
-             (SELECT COUNT(*) FROM order_files f WHERE f.order_id = o.id) AS file_count,
-             (SELECT COALESCE(SUM(COALESCE(f.verified_pages_or_slides, f.detected_pages_or_slides, 1) * pc.copies), 0)
-              FROM order_files f JOIN print_configurations pc ON pc.order_file_id = f.id
-              WHERE f.order_id = o.id) AS total_pages
-      FROM orders o
-      JOIN users u ON u.id = o.student_id
-      LEFT JOIN student_profiles sp ON sp.user_id = o.student_id
-      LEFT JOIN users lu ON lu.id = o.locked_by_user_id
-      WHERE o.shop_id = ?
-    `;
+      let query = `
+        SELECT o.*, sp.full_name AS student_name, sp.roll_number, sp.phone AS student_phone,
+               u.email AS student_email, lu.email AS locked_by_email,
+               (SELECT COUNT(*) FROM order_files f WHERE f.order_id = o.id) AS file_count,
+               (SELECT COALESCE(SUM(COALESCE(f.verified_pages_or_slides, f.detected_pages_or_slides, 1) * pc.copies), 0)
+                FROM order_files f JOIN print_configurations pc ON pc.order_file_id = f.id
+                WHERE f.order_id = o.id) AS total_pages
+        FROM orders o
+        JOIN users u ON u.id = o.student_id
+        LEFT JOIN student_profiles sp ON sp.user_id = o.student_id
+        LEFT JOIN users lu ON lu.id = o.locked_by_user_id
+        WHERE o.shop_id = ?
+      `;
 
-    const params: Array<string | number> = [shopId];
+      const params: Array<string | number> = [shopId];
 
-    if (statusFilter) {
-      const statuses = statusFilter.split(',').map((s) => s.trim()).filter(Boolean);
-      if (statuses.length > 0) {
-        query += ` AND o.status IN (${statuses.map(() => '?').join(',')})`;
-        params.push(...statuses);
+      if (statusFilter) {
+        const statuses = statusFilter.split(',').map((s) => s.trim()).filter(Boolean);
+        if (statuses.length > 0) {
+          query += ` AND o.status IN (${statuses.map(() => '?').join(',')})`;
+          params.push(...statuses);
+        }
       }
-    }
 
-    if (search) {
-      query += ` AND (LOWER(o.order_number) LIKE ? OR LOWER(COALESCE(sp.full_name, '')) LIKE ? OR LOWER(COALESCE(sp.roll_number, '')) LIKE ?)`;
-      const like = `%${search}%`;
-      params.push(like, like, like);
-    }
+      if (search) {
+        query += ` AND (LOWER(o.order_number) LIKE ? OR LOWER(COALESCE(sp.full_name, '')) LIKE ? OR LOWER(COALESCE(sp.roll_number, '')) LIKE ?)`;
+        const like = `%${search}%`;
+        params.push(like, like, like);
+      }
 
-    // Paid queue strictly sorted FIFO by paid_at; other views sorted newest first or submitted FIFO
-    if (statusFilter === 'paid_queued') {
-      query += ' ORDER BY o.paid_at ASC, o.id ASC';
-    } else if (statusFilter === 'pending_review') {
-      query += ' ORDER BY o.submitted_at ASC, o.id ASC';
-    } else {
-      query += ' ORDER BY o.updated_at DESC, o.id DESC';
-    }
+      if (statusFilter === 'paid_queued') {
+        query += ' ORDER BY o.paid_at ASC, o.id ASC';
+      } else if (statusFilter === 'pending_review') {
+        query += ' ORDER BY o.submitted_at ASC, o.id ASC';
+      } else {
+        query += ' ORDER BY o.updated_at DESC, o.id DESC';
+      }
 
-    const orders = db.prepare(query).all(...params);
-    res.json({ orders });
+      const orders = await db.queryAll(query, params);
+      res.json({ orders });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  shopkeeperOrdersRouter.get('/:orderId', (req, res, next) => {
+  shopkeeperOrdersRouter.get('/:orderId', async (req, res, next) => {
     try {
-      const order = loadFullOrder(db, Number(req.params.orderId));
+      const order = await loadFullOrder(db, Number(req.params.orderId));
       if (Number(order.shop_id) !== req.user!.shopId) {
         throw new AppError(403, 'Order does not belong to your shop');
       }
@@ -569,30 +595,31 @@ export function createOrdersRouter(
     }
   });
 
-  shopkeeperOrdersRouter.post('/:orderId/lock', (req, res, next) => {
+  shopkeeperOrdersRouter.post('/:orderId/lock', async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
-      const order = db.prepare('SELECT id, shop_id, locked_by_user_id, locked_at FROM orders WHERE id = ?').get(orderId) as
-        | { id: number; shop_id: number; locked_by_user_id: number | null; locked_at: string | null }
-        | undefined;
+      const order = await db.queryOne<{ id: number; shop_id: number }>(
+        'SELECT id, shop_id FROM orders WHERE id = ?',
+        [orderId]
+      );
       if (!order) throw new AppError(404, 'Order not found');
       if (order.shop_id !== req.user!.shopId) throw new AppError(403, 'Not your shop');
 
-      db.prepare("UPDATE orders SET locked_by_user_id = ?, locked_at = datetime('now') WHERE id = ?").run(
+      await db.execute("UPDATE orders SET locked_by_user_id = ?, locked_at = datetime('now') WHERE id = ?", [
         req.user!.id,
-        orderId
-      );
+        orderId,
+      ]);
       res.json({ lockedBy: req.user!.id });
     } catch (err) {
       next(err);
     }
   });
 
-  shopkeeperOrdersRouter.post('/:orderId/review', (req, res, next) => {
+  shopkeeperOrdersRouter.post('/:orderId/review', async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
       const data = reviewOrderSchema.parse(req.body);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (Number(order.shop_id) !== req.user!.shopId) throw new AppError(403, 'Order belongs to another shop');
 
@@ -601,41 +628,50 @@ export function createOrdersRouter(
         throw new AppError(409, `Order is already "${currentStatus}" and cannot be reviewed again.`);
       }
 
-      const shop = db.prepare('SELECT payment_expiry_hours FROM shops WHERE id = ?').get(req.user!.shopId!) as {
-        payment_expiry_hours: number;
-      };
-      const expiryHours = shop?.payment_expiry_hours ?? 24;
+      const shop = await db.queryOne<{ payment_expiry_hours: number }>(
+        'SELECT payment_expiry_hours FROM shops WHERE id = ?',
+        [req.user!.shopId!]
+      );
+      const expiryHours = Number(shop?.payment_expiry_hours ?? 24);
 
-      withTransaction(db, () => {
+      await db.transaction(async (tx) => {
         if (data.decision === 'reject') {
           assertValidTransition('pending_review', 'rejected');
-          db.prepare(`
+          await tx.execute(
+            `
             UPDATE orders
             SET status = 'rejected', rejection_reason = ?, locked_by_user_id = NULL, updated_at = datetime('now')
             WHERE id = ?
-          `).run(data.rejectionReason, orderId);
+          `,
+            [data.rejectionReason, orderId]
+          );
 
-          db.prepare(`
+          await tx.execute(
+            `
             INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
             VALUES (?, 'pending_review', 'rejected', ?, ?)
-          `).run(orderId, req.user!.id, `Rejected: ${data.rejectionReason}`);
+          `,
+            [orderId, req.user!.id, `Rejected: ${data.rejectionReason}`]
+          );
         } else {
           assertValidTransition('pending_review', 'awaiting_payment');
 
           if (data.fileUpdates) {
             for (const upd of data.fileUpdates) {
-              const fileRow = db
-                .prepare('SELECT id FROM order_files WHERE id = ? AND order_id = ?')
-                .get(upd.orderFileId, orderId);
+              const fileRow = await tx.queryOne(
+                'SELECT id FROM order_files WHERE id = ? AND order_id = ?',
+                [upd.orderFileId, orderId]
+              );
               if (!fileRow) continue;
 
               if (upd.verifiedPagesOrSlides !== undefined) {
-                db.prepare('UPDATE order_files SET verified_pages_or_slides = ? WHERE id = ?').run(
+                await tx.execute('UPDATE order_files SET verified_pages_or_slides = ? WHERE id = ?', [
                   upd.verifiedPagesOrSlides,
-                  upd.orderFileId
-                );
+                  upd.orderFileId,
+                ]);
               }
-              db.prepare(`
+              await tx.execute(
+                `
                 UPDATE print_configurations
                 SET color_mode = COALESCE(?, color_mode),
                     print_sides = COALESCE(?, print_sides),
@@ -645,19 +681,22 @@ export function createOrdersRouter(
                     confirmed_item_total_paise = COALESCE(?, confirmed_item_total_paise),
                     updated_at = datetime('now')
                 WHERE order_file_id = ?
-              `).run(
-                upd.colorMode ?? null,
-                upd.printSides ?? null,
-                upd.copies ?? null,
-                upd.paperSize ?? null,
-                upd.bindingType ?? null,
-                upd.confirmedItemTotalPaise ?? null,
-                upd.orderFileId
+              `,
+                [
+                  upd.colorMode ?? null,
+                  upd.printSides ?? null,
+                  upd.copies ?? null,
+                  upd.paperSize ?? null,
+                  upd.bindingType ?? null,
+                  upd.confirmedItemTotalPaise ?? null,
+                  upd.orderFileId,
+                ]
               );
             }
           }
 
-          db.prepare(`
+          await tx.execute(
+            `
             UPDATE orders
             SET status = 'awaiting_payment',
                 final_total_paise = ?,
@@ -667,26 +706,31 @@ export function createOrdersRouter(
                 locked_by_user_id = NULL,
                 updated_at = datetime('now')
             WHERE id = ?
-          `).run(data.finalTotalPaise, data.priceAdjustmentNote ?? null, expiryHours, orderId);
+          `,
+            [data.finalTotalPaise, data.priceAdjustmentNote ?? null, expiryHours, orderId]
+          );
 
           const priceChanged = data.finalTotalPaise !== Number(order.estimated_total_paise);
-          db.prepare(`
+          await tx.execute(
+            `
             INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
             VALUES (?, 'pending_review', 'awaiting_payment', ?, ?)
-          `).run(
-            orderId,
-            req.user!.id,
-            priceChanged
-              ? `Accepted with final price ₹${(data.finalTotalPaise / 100).toFixed(2)} (${
-                  data.priceAdjustmentNote || 'verified by shopkeeper'
-                })`
-              : `Accepted at ₹${(data.finalTotalPaise / 100).toFixed(2)}`
+          `,
+            [
+              orderId,
+              req.user!.id,
+              priceChanged
+                ? `Accepted with final price ₹${(data.finalTotalPaise / 100).toFixed(2)} (${
+                    data.priceAdjustmentNote || 'verified by shopkeeper'
+                  })`
+                : `Accepted at ₹${(data.finalTotalPaise / 100).toFixed(2)}`,
+            ]
           );
         }
       });
 
       if (data.decision === 'reject') {
-        notifications.notifyUser({
+        await notifications.notifyUser({
           userId: Number(order.student_id),
           orderId,
           type: 'order_rejected',
@@ -695,7 +739,7 @@ export function createOrdersRouter(
           sendEmail: true,
         });
       } else {
-        notifications.notifyUser({
+        await notifications.notifyUser({
           userId: Number(order.student_id),
           orderId,
           type: 'order_accepted',
@@ -707,25 +751,23 @@ export function createOrdersRouter(
         });
       }
 
-      res.json({ order: loadFullOrder(db, orderId) });
+      res.json({ order: await loadFullOrder(db, orderId) });
     } catch (err) {
       next(err);
     }
   });
 
-  shopkeeperOrdersRouter.post('/:orderId/status', (req, res, next) => {
+  shopkeeperOrdersRouter.post('/:orderId/status', async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
       const data = transitionStatusSchema.parse(req.body);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (Number(order.shop_id) !== req.user!.shopId) throw new AppError(403, 'Order belongs to another shop');
 
       const currentStatus = String(order.status) as OrderStatus;
 
-      // Optimistic concurrency & state transition validation
       if (data.status === 'ready_for_pickup' && currentStatus === 'completed' && data.undoCompletion) {
-        // Guarded 30-minute undo window for accidental completion click
         const completedAt = order.completed_at ? new Date(String(order.completed_at) + 'Z').getTime() : 0;
         const minutesElapsed = (Date.now() - completedAt) / 60000;
         if (minutesElapsed > 30) {
@@ -735,22 +777,22 @@ export function createOrdersRouter(
 
       assertValidTransition(currentStatus, data.status);
 
-      const updatedCount = withTransaction(db, () => {
+      const updatedCount = await db.transaction(async (tx) => {
         let sql = "UPDATE orders SET status = ?, updated_at = datetime('now')";
+        const params: Array<string | number> = [data.status];
+
         if (data.status === 'printing') {
           sql += ", printing_started_at = datetime('now')";
         } else if (data.status === 'ready_for_pickup') {
           sql += ", ready_at = COALESCE(ready_at, datetime('now'))";
         } else if (data.status === 'completed') {
           sql += ", completed_at = datetime('now'), previous_status_before_complete = ?";
+          params.push(currentStatus);
         }
         sql += ' WHERE id = ? AND status = ?';
+        params.push(orderId, currentStatus);
 
-        const stmt = db.prepare(sql);
-        const result =
-          data.status === 'completed'
-            ? stmt.run(data.status, currentStatus, orderId, currentStatus)
-            : stmt.run(data.status, orderId, currentStatus);
+        const result = await tx.execute(sql, params);
 
         if (result.changes === 0) {
           throw new AppError(
@@ -761,19 +803,22 @@ export function createOrdersRouter(
         }
 
         if (data.status === 'refund_pending') {
-          db.prepare("UPDATE payments SET status = 'refund_pending', refund_reason = ?, updated_at = datetime('now') WHERE order_id = ? AND status = 'paid'").run(
-            data.note ?? 'Shop unable to fulfill order after payment',
-            orderId
+          await tx.execute(
+            "UPDATE payments SET status = 'refund_pending', refund_reason = ?, updated_at = datetime('now') WHERE order_id = ? AND status = 'paid'",
+            [data.note ?? 'Shop unable to fulfill order after payment', orderId]
           );
         }
 
-        db.prepare(`
+        await tx.execute(
+          `
           INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
           VALUES (?, ?, ?, ?, ?)
-        `).run(orderId, currentStatus, data.status, req.user!.id, data.note ?? `Updated to ${data.status}`);
+        `,
+          [orderId, currentStatus, data.status, req.user!.id, data.note ?? `Updated to ${data.status}`]
+        );
 
         if (data.undoCompletion) {
-          recordAuditLog(db, {
+          await recordAuditLog(tx, {
             actorUserId: req.user!.id,
             actorRole: 'shopkeeper',
             action: 'UNDO_ORDER_COMPLETION',
@@ -788,7 +833,7 @@ export function createOrdersRouter(
 
       if (updatedCount > 0) {
         if (data.status === 'printing') {
-          notifications.notifyUser({
+          await notifications.notifyUser({
             userId: Number(order.student_id),
             orderId,
             type: 'order_printing',
@@ -796,7 +841,7 @@ export function createOrdersRouter(
             message: 'The shopkeeper has started printing your order.',
           });
         } else if (data.status === 'ready_for_pickup') {
-          notifications.notifyUser({
+          await notifications.notifyUser({
             userId: Number(order.student_id),
             orderId,
             type: 'order_ready',
@@ -805,7 +850,7 @@ export function createOrdersRouter(
             sendEmail: true,
           });
         } else if (data.status === 'completed') {
-          notifications.notifyUser({
+          await notifications.notifyUser({
             userId: Number(order.student_id),
             orderId,
             type: 'order_completed',
@@ -813,7 +858,7 @@ export function createOrdersRouter(
             message: 'Marked as collected at the counter. Thank you!',
           });
         } else if (data.status === 'refund_pending') {
-          notifications.notifyUser({
+          await notifications.notifyUser({
             userId: Number(order.student_id),
             orderId,
             type: 'refund_pending',
@@ -824,7 +869,7 @@ export function createOrdersRouter(
         }
       }
 
-      res.json({ order: loadFullOrder(db, orderId) });
+      res.json({ order: await loadFullOrder(db, orderId) });
     } catch (err) {
       next(err);
     }
@@ -833,37 +878,39 @@ export function createOrdersRouter(
   return { studentOrdersRouter, shopkeeperOrdersRouter };
 }
 
-export function loadFullOrder(db: DatabaseSync, orderId: number): Record<string, unknown> {
-  const order = db
-    .prepare(`
-      SELECT o.*, s.name AS shop_name, s.location_text AS shop_location, s.operational_status AS shop_status,
-             sp.full_name AS student_name, sp.roll_number, sp.phone AS student_phone, sp.department,
-             u.email AS student_email
-      FROM orders o
-      JOIN shops s ON s.id = o.shop_id
-      JOIN users u ON u.id = o.student_id
-      LEFT JOIN student_profiles sp ON sp.user_id = o.student_id
-      WHERE o.id = ?
-    `)
-    .get(orderId) as Record<string, unknown> | undefined;
+export async function loadFullOrder(db: DbClient, orderId: number): Promise<Record<string, unknown>> {
+  const order = await db.queryOne<Record<string, unknown>>(
+    `
+    SELECT o.*, s.name AS shop_name, s.location_text AS shop_location, s.operational_status AS shop_status,
+           sp.full_name AS student_name, sp.roll_number, sp.phone AS student_phone, sp.department,
+           u.email AS student_email
+    FROM orders o
+    JOIN shops s ON s.id = o.shop_id
+    JOIN users u ON u.id = o.student_id
+    LEFT JOIN student_profiles sp ON sp.user_id = o.student_id
+    WHERE o.id = ?
+  `,
+    [orderId]
+  );
 
   if (!order) {
     throw new AppError(404, 'Order not found');
   }
 
-  const rawFiles = db
-    .prepare(`
-      SELECT f.*,
-             pc.color_mode, pc.print_sides, pc.copies, pc.paper_size, pc.page_range,
-             pc.binding_type, pc.slides_per_sheet, pc.photo_option, pc.file_notes,
-             pc.estimated_unit_paise, pc.estimated_binding_paise,
-             pc.estimated_item_total_paise, pc.confirmed_item_total_paise, pc.config_snapshot_json
-      FROM order_files f
-      LEFT JOIN print_configurations pc ON pc.order_file_id = f.id
-      WHERE f.order_id = ?
-      ORDER BY f.id ASC
-    `)
-    .all(orderId) as Array<Record<string, unknown>>;
+  const rawFiles = await db.queryAll<Record<string, unknown>>(
+    `
+    SELECT f.*,
+           pc.color_mode, pc.print_sides, pc.copies, pc.paper_size, pc.page_range,
+           pc.binding_type, pc.slides_per_sheet, pc.photo_option, pc.file_notes,
+           pc.estimated_unit_paise, pc.estimated_binding_paise,
+           pc.estimated_item_total_paise, pc.confirmed_item_total_paise, pc.config_snapshot_json
+    FROM order_files f
+    LEFT JOIN print_configurations pc ON pc.order_file_id = f.id
+    WHERE f.order_id = ?
+    ORDER BY f.id ASC
+  `,
+    [orderId]
+  );
 
   const files = rawFiles.map((f) => ({
     id: f.id,
@@ -872,7 +919,7 @@ export function loadFullOrder(db: DatabaseSync, orderId: number): Record<string,
     file_extension: f.file_extension,
     category: getFileCategory(String(f.file_extension)),
     mime_type: f.mime_type,
-    file_size_bytes: f.file_size_bytes,
+    file_size_bytes: Number(f.file_size_bytes),
     storage_key: f.storage_key,
     converted_pdf_key: f.converted_pdf_key,
     hasConvertedPdf: Boolean(f.converted_pdf_key),
@@ -899,39 +946,41 @@ export function loadFullOrder(db: DatabaseSync, orderId: number): Record<string,
     },
   }));
 
-  const payments = db
-    .prepare(`
-      SELECT id, gateway, gateway_order_id, gateway_payment_id, amount_paise, currency,
-             status, signature_verified, webhook_verified, failure_reason, refund_id, refund_reason,
-             created_at, paid_at
-      FROM payments
-      WHERE order_id = ?
-      ORDER BY id DESC
-    `)
-    .all(orderId);
+  const payments = await db.queryAll(
+    `
+    SELECT id, gateway, gateway_order_id, gateway_payment_id, amount_paise, currency,
+           status, signature_verified, webhook_verified, failure_reason, refund_id, refund_reason,
+           created_at, paid_at
+    FROM payments
+    WHERE order_id = ?
+    ORDER BY id DESC
+  `,
+    [orderId]
+  );
 
-  const history = db
-    .prepare(`
-      SELECT h.*, u.email AS changed_by_email, u.role AS changed_by_role
-      FROM order_status_history h
-      LEFT JOIN users u ON u.id = h.changed_by_user_id
-      WHERE h.order_id = ?
-      ORDER BY h.id ASC
-    `)
-    .all(orderId);
+  const history = await db.queryAll(
+    `
+    SELECT h.*, u.email AS changed_by_email, u.role AS changed_by_role
+    FROM order_status_history h
+    LEFT JOIN users u ON u.id = h.changed_by_user_id
+    WHERE h.order_id = ?
+    ORDER BY h.id ASC
+  `,
+    [orderId]
+  );
 
-  // Queue position if currently paid_queued
   let queuePosition: number | null = null;
   if (order.status === 'paid_queued') {
-    const pos = db
-      .prepare(`
-        SELECT COUNT(*) as ahead
-        FROM orders
-        WHERE shop_id = ? AND status = 'paid_queued'
-          AND (paid_at < ? OR (paid_at = ? AND id <= ?))
-      `)
-      .get(order.shop_id as number, order.paid_at as string, order.paid_at as string, orderId) as { ahead: number };
-    queuePosition = pos.ahead;
+    const pos = await db.queryOne<{ ahead: number }>(
+      `
+      SELECT COUNT(*) as ahead
+      FROM orders
+      WHERE shop_id = ? AND status = 'paid_queued'
+        AND (paid_at < ? OR (paid_at = ? AND id <= ?))
+    `,
+      [Number(order.shop_id), String(order.paid_at), String(order.paid_at), orderId]
+    );
+    queuePosition = Number(pos?.ahead ?? 1);
   }
 
   return {
@@ -942,4 +991,3 @@ export function loadFullOrder(db: DatabaseSync, orderId: number): Record<string,
     history,
   };
 }
-

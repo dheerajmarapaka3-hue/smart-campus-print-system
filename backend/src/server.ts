@@ -1,28 +1,46 @@
 import { loadEnv } from './config/env.js';
-import { openDatabase, runMigrations } from './db/database.js';
+import { createDbClient } from './db/database.js';
 import { seedInitialData } from './db/seed.js';
+import { createStorageProvider } from './storage/storageProvider.js';
 import { createApp } from './app.js';
 import { runMaintenancePass } from './jobs/maintenanceJobs.js';
 
-const env = loadEnv();
-const db = openDatabase(env.databasePath);
-runMigrations(db);
-seedInitialData(db, { seedDemoAccounts: env.seedDemoAccounts && env.nodeEnv !== 'production' });
+async function bootstrap() {
+  const env = loadEnv();
+  const db = createDbClient({
+    databaseUrl: env.databaseUrl,
+    databaseSsl: env.databaseSsl,
+    databasePath: env.databasePath,
+  });
 
-const { app, notifications } = createApp(db, env);
+  await db.runMigrations();
+  await seedInitialData(db, {
+    seedDemoAccounts: env.seedDemoAccounts && env.nodeEnv !== 'production',
+    bootstrapAdminEmail: env.bootstrapAdminEmail,
+    bootstrapAdminPassword: env.bootstrapAdminPassword,
+    bootstrapShopkeeperEmail: env.bootstrapShopkeeperEmail,
+    bootstrapShopkeeperPassword: env.bootstrapShopkeeperPassword,
+  });
 
-// Periodic maintenance: expire unpaid accepted orders & purge expired private files every 15 minutes
-const maintenanceInterval = setInterval(() => {
-  try {
-    runMaintenancePass(db, env, notifications);
-  } catch (err) {
-    console.error('[Maintenance Job Error]', err);
-  }
-}, 15 * 60 * 1000);
-maintenanceInterval.unref();
+  const storageProvider = createStorageProvider(env);
+  const { app, notifications } = createApp(db, env, storageProvider);
 
-app.listen(env.port, () => {
-  console.log(`HITAM Smart Campus Print API running on http://localhost:${env.port}`);
-  console.log(`Payment Mode: ${env.paymentGateway.toUpperCase()} | Database: ${env.databasePath}`);
+  const maintenanceInterval = setInterval(() => {
+    void runMaintenancePass(db, storageProvider, notifications).catch((err) => {
+      console.error('[Maintenance Job Error]', err);
+    });
+  }, 15 * 60 * 1000);
+  maintenanceInterval.unref();
+
+  app.listen(env.port, () => {
+    console.log(`HITAM Smart Campus Print API running on port ${env.port}`);
+    console.log(
+      `Env: ${env.nodeEnv} | DB: ${db.dialect.toUpperCase()} | Storage: ${storageProvider.kind.toUpperCase()} | Payment: ${env.paymentGateway.toUpperCase()}`
+    );
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('[Fatal Boot Error]', err);
+  process.exit(1);
 });
-

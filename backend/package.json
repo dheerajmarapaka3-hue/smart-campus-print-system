@@ -5,12 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc && node -e \"const fs=require('fs'),p=require('path');fs.mkdirSync('dist/db/migrations',{recursive:true});for(const f of fs.readdirSync('src/db/migrations'))fs.copyFileSync(p.join('src/db/migrations',f),p.join('dist/db/migrations',f))\"",
+    "build": "tsc && node -e \"const fs=require('fs'),p=require('path');for(const d of ['migrations','migrations_pg']){fs.mkdirSync(p.join('dist/db',d),{recursive:true});for(const f of fs.readdirSync(p.join('src/db',d)))fs.copyFileSync(p.join('src/db',d,f),p.join('dist/db',d,f))}\"",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
@@ -21,9 +22,10 @@
     "jsonwebtoken": "^9.0.2",
     "jszip": "^3.10.1",
     "mammoth": "^1.8.0",
-    "multer": "^1.4.5-lts.2",
+    "multer": "^2.0.2",
     "nodemailer": "^6.10.0",
     "pdf-lib": "^1.17.1",
+    "pg": "^8.13.3",
     "xlsx": "^0.18.5",
     "zod": "^3.24.2"
   },
@@ -35,6 +37,7 @@
     "@types/multer": "^1.4.12",
     "@types/node": "^22.13.4",
     "@types/nodemailer": "^6.4.17",
+    "@types/pg": "^8.11.11",
     "@types/supertest": "^6.0.2",
     "supertest": "^7.0.0",
     "tsx": "^4.19.3",

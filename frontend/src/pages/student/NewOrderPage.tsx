@@ -47,6 +47,8 @@ export function NewOrderPage() {
   const [deadlineNote, setDeadlineNote] = useState('');
   const [estimate, setEstimate] = useState<{
     estimatedTotalPaise: number;
+    totalPrintedPages: number;
+    totalBindings: number;
     breakdown: Array<{ stagedUploadId: number; itemTotalPaise: number; breakdownText: string }>;
   } | null>(null);
 
@@ -144,6 +146,8 @@ export function NewOrderPage() {
     const timer = setTimeout(() => {
       apiFetch<{
         estimatedTotalPaise: number;
+        totalPrintedPages: number;
+        totalBindings: number;
         breakdown: Array<{ stagedUploadId: number; itemTotalPaise: number; breakdownText: string }>;
       }>('/orders/estimate', {
         method: 'POST',
@@ -332,11 +336,11 @@ export function NewOrderPage() {
         </div>
       )}
 
-      {hasPlaceholderRates && (
-        <div className="alert alert-info">
-          Displayed estimates use configurable placeholder rates until the HITAM Xerox counter enters its final shop rates. The shopkeeper confirms your exact final price before payment.
-        </div>
-      )}
+      <div className="alert alert-info">
+        <strong>Standard Campus Rates:</strong> ₹3.00 per printed page (single or double-sided) • Optional Binding: ₹40.00 per bound document.{' '}
+        {hasPlaceholderRates ? 'Some custom options are still marked adjustable. ' : ''}
+        Final order price is confirmed by the shopkeeper before payment.
+      </div>
 
       {/* Zone 1: Multi-File Upload */}
       <div className="card card-pad">
@@ -747,7 +751,15 @@ export function NewOrderPage() {
           >
             <div>
               <div style={{ fontSize: '0.84rem', color: '#475569' }}>
-                Estimated Total ({readyEntries.length} file{readyEntries.length > 1 ? 's' : ''})
+                Estimated Total ({readyEntries.length} file{readyEntries.length > 1 ? 's' : ''}
+                {estimate
+                  ? ` • ${estimate.totalPrintedPages} printed page${estimate.totalPrintedPages > 1 ? 's' : ''}${
+                      estimate.totalBindings > 0
+                        ? ` + ${estimate.totalBindings} binding${estimate.totalBindings > 1 ? 's' : ''}`
+                        : ''
+                    }`
+                  : ''}
+                )
               </div>
               <div className="mono" style={{ fontSize: '1.45rem', fontWeight: 700, color: '#0f172a' }}>
                 {estimate ? formatRupees(estimate.estimatedTotalPaise) : 'Calculating...'}

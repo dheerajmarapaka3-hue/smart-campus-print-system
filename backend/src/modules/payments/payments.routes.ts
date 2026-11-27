@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../../db/database.js';
 import type { EnvConfig } from '../../config/env.js';
 import { AppError } from '../../middleware/errorHandler.js';
-import { withTransaction } from '../../db/database.js';
 import { PaymentGatewayAdapter } from './paymentGateway.js';
 import { assertValidTransition, type OrderStatus } from '../orders/stateMachine.js';
 import { loadFullOrder } from '../orders/orders.routes.js';
@@ -39,7 +38,7 @@ const refundSchema = z.object({
 });
 
 export function createPaymentsRouter(
-  db: DatabaseSync,
+  db: DbClient,
   env: EnvConfig,
   notifications: NotificationService,
   requireAuth: ReturnType<typeof import('../../middleware/auth.js').createAuthMiddleware>['requireAuth'],
@@ -48,48 +47,51 @@ export function createPaymentsRouter(
   const router = Router();
   const gateway = new PaymentGatewayAdapter(env);
 
-  function markOrderPaymentVerified(params: {
+  async function markOrderPaymentVerified(params: {
     orderId: number;
     gatewayOrderId: string;
     gatewayPaymentId: string;
     viaWebhook: boolean;
     actorUserId: number | null;
-  }): { alreadyPaid: boolean; duplicatePaymentFlagged: boolean } {
-    return withTransaction(db, () => {
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(params.orderId) as
-        | Record<string, unknown>
-        | undefined;
+  }): Promise<{ alreadyPaid: boolean; duplicatePaymentFlagged: boolean }> {
+    return db.transaction(async (tx) => {
+      const order = await tx.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [
+        params.orderId,
+      ]);
       if (!order) {
         throw new AppError(404, 'Order not found');
       }
 
       const currentStatus = String(order.status) as OrderStatus;
-      const payment = db
-        .prepare('SELECT * FROM payments WHERE gateway_order_id = ? AND order_id = ?')
-        .get(params.gatewayOrderId, params.orderId) as Record<string, unknown> | undefined;
+      const payment = await tx.queryOne<Record<string, unknown>>(
+        'SELECT * FROM payments WHERE gateway_order_id = ? AND order_id = ?',
+        [params.gatewayOrderId, params.orderId]
+      );
 
       if (!payment) {
         throw new AppError(404, 'Payment transaction record not found');
       }
 
-      // Idempotency guard: if order already paid (e.g. duplicate webhook or double verification)
       if (['paid_queued', 'printing', 'ready_for_pickup', 'completed'].includes(currentStatus)) {
-        const existingPaid = db
-          .prepare("SELECT gateway_payment_id FROM payments WHERE order_id = ? AND status = 'paid' LIMIT 1")
-          .get(params.orderId) as { gateway_payment_id: string } | undefined;
+        const existingPaid = await tx.queryOne<{ gateway_payment_id: string }>(
+          "SELECT gateway_payment_id FROM payments WHERE order_id = ? AND status = 'paid' LIMIT 1",
+          [params.orderId]
+        );
 
         if (existingPaid && existingPaid.gateway_payment_id !== params.gatewayPaymentId) {
-          // A different second payment succeeded on an already-paid order -> flag for automatic refund!
-          db.prepare(`
+          await tx.execute(
+            `
             UPDATE payments
             SET status = 'refund_pending',
                 gateway_payment_id = ?,
                 refund_reason = 'Duplicate payment detected for already paid order',
                 updated_at = datetime('now')
             WHERE id = ?
-          `).run(params.gatewayPaymentId, Number(payment.id));
+          `,
+            [params.gatewayPaymentId, Number(payment.id)]
+          );
 
-          recordAuditLog(db, {
+          await recordAuditLog(tx, {
             actorUserId: params.actorUserId,
             actorRole: 'system',
             action: 'DUPLICATE_PAYMENT_DETECTED',
@@ -102,16 +104,17 @@ export function createPaymentsRouter(
         }
 
         if (params.viaWebhook && Number(payment.webhook_verified) !== 1) {
-          db.prepare("UPDATE payments SET webhook_verified = 1, updated_at = datetime('now') WHERE id = ?").run(
-            Number(payment.id)
-          );
+          await tx.execute("UPDATE payments SET webhook_verified = 1, updated_at = datetime('now') WHERE id = ?", [
+            Number(payment.id),
+          ]);
         }
         return { alreadyPaid: true, duplicatePaymentFlagged: false };
       }
 
       assertValidTransition(currentStatus, 'paid_queued');
 
-      db.prepare(`
+      await tx.execute(
+        `
         UPDATE payments
         SET status = 'paid',
             gateway_payment_id = ?,
@@ -120,39 +123,51 @@ export function createPaymentsRouter(
             paid_at = COALESCE(paid_at, datetime('now')),
             updated_at = datetime('now')
         WHERE id = ?
-      `).run(params.gatewayPaymentId, params.viaWebhook ? 1 : 0, params.viaWebhook ? 1 : 0, Number(payment.id));
+      `,
+        [params.gatewayPaymentId, params.viaWebhook ? 1 : 0, params.viaWebhook ? 1 : 0, Number(payment.id)]
+      );
 
-      db.prepare(`
+      await tx.execute(
+        `
         UPDATE orders
         SET status = 'paid_queued',
             paid_at = COALESCE(paid_at, datetime('now')),
             updated_at = datetime('now')
         WHERE id = ?
-      `).run(params.orderId);
+      `,
+        [params.orderId]
+      );
 
-      db.prepare(`
+      await tx.execute(
+        `
         INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
         VALUES (?, ?, 'paid_queued', ?, ?)
-      `).run(
-        params.orderId,
-        currentStatus,
-        params.actorUserId,
-        params.viaWebhook
-          ? `Payment verified via webhook (${params.gatewayPaymentId})`
-          : `Payment signature verified (${params.gatewayPaymentId})`
+      `,
+        [
+          params.orderId,
+          currentStatus,
+          params.actorUserId,
+          params.viaWebhook
+            ? `Payment verified via webhook (${params.gatewayPaymentId})`
+            : `Payment signature verified (${params.gatewayPaymentId})`,
+        ]
       );
 
       return { alreadyPaid: false, duplicatePaymentFlagged: false };
     });
   }
 
-  function sendPostPaymentNotifications(orderId: number): void {
-    const order = db.prepare('SELECT id, order_number, student_id, shop_id, final_total_paise FROM orders WHERE id = ?').get(orderId) as
-      | { id: number; order_number: string; student_id: number; shop_id: number; final_total_paise: number }
-      | undefined;
+  async function sendPostPaymentNotifications(orderId: number): Promise<void> {
+    const order = await db.queryOne<{
+      id: number;
+      order_number: string;
+      student_id: number;
+      shop_id: number;
+      final_total_paise: number;
+    }>('SELECT id, order_number, student_id, shop_id, final_total_paise FROM orders WHERE id = ?', [orderId]);
     if (!order) return;
 
-    notifications.notifyUser({
+    await notifications.notifyUser({
       userId: order.student_id,
       orderId: order.id,
       type: 'payment_verified',
@@ -160,7 +175,7 @@ export function createPaymentsRouter(
       message: `₹${(order.final_total_paise / 100).toFixed(2)} received. Your order is now in the printing queue.`,
     });
 
-    notifications.notifyShopkeepers({
+    await notifications.notifyShopkeepers({
       shopId: order.shop_id,
       orderId: order.id,
       type: 'order_paid',
@@ -174,7 +189,7 @@ export function createPaymentsRouter(
       const orderId = Number(req.params.orderId);
       const body = initiateSchema.parse(req.body ?? {});
 
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (Number(order.student_id) !== req.user!.id) throw new AppError(403, 'Not your order');
 
@@ -192,16 +207,16 @@ export function createPaymentsRouter(
         throw new AppError(400, 'Order final amount must be greater than ₹0');
       }
 
-      // Reuse an existing active unpaid payment attempt if still processing/created
-      const activePayment = db
-        .prepare("SELECT * FROM payments WHERE order_id = ? AND status IN ('created', 'processing') ORDER BY id DESC LIMIT 1")
-        .get(orderId) as Record<string, unknown> | undefined;
+      const activePayment = await db.queryOne<Record<string, unknown>>(
+        "SELECT * FROM payments WHERE order_id = ? AND status IN ('created', 'processing') ORDER BY id DESC LIMIT 1",
+        [orderId]
+      );
 
       if (activePayment && Number(activePayment.amount_paise) === amountPaise) {
         if (status === 'awaiting_payment') {
-          db.prepare("UPDATE orders SET status = 'payment_processing', updated_at = datetime('now') WHERE id = ?").run(
-            orderId
-          );
+          await db.execute("UPDATE orders SET status = 'payment_processing', updated_at = datetime('now') WHERE id = ?", [
+            orderId,
+          ]);
         }
         res.json({
           payment: {
@@ -223,22 +238,28 @@ export function createPaymentsRouter(
         receiptKey: `${String(order.order_number)}_${idempKey}`.slice(0, 40),
       });
 
-      withTransaction(db, () => {
+      await db.transaction(async (tx) => {
         if (status === 'awaiting_payment') {
           assertValidTransition('awaiting_payment', 'payment_processing');
-          db.prepare("UPDATE orders SET status = 'payment_processing', updated_at = datetime('now') WHERE id = ?").run(
-            orderId
-          );
-          db.prepare(`
+          await tx.execute("UPDATE orders SET status = 'payment_processing', updated_at = datetime('now') WHERE id = ?", [
+            orderId,
+          ]);
+          await tx.execute(
+            `
             INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
             VALUES (?, 'awaiting_payment', 'payment_processing', ?, 'Student initiated checkout')
-          `).run(orderId, req.user!.id);
+          `,
+            [orderId, req.user!.id]
+          );
         }
 
-        db.prepare(`
+        await tx.execute(
+          `
           INSERT INTO payments (order_id, gateway, gateway_order_id, amount_paise, currency, status, idempotency_key)
           VALUES (?, ?, ?, ?, ?, 'processing', ?)
-        `).run(orderId, gwOrder.gateway, gwOrder.gatewayOrderId, gwOrder.amountPaise, gwOrder.currency, idempKey);
+        `,
+          [orderId, gwOrder.gateway, gwOrder.gatewayOrderId, gwOrder.amountPaise, gwOrder.currency, idempKey]
+        );
       });
 
       res.status(201).json({
@@ -252,19 +273,19 @@ export function createPaymentsRouter(
     }
   });
 
-  // Never trusts client success flags — requires cryptographic HMAC signature match!
-  router.post('/verify', requireAuth, requireRole('student'), (req, res, next) => {
+  router.post('/verify', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const data = verifySchema.parse(req.body);
-      const order = db.prepare('SELECT student_id FROM orders WHERE id = ?').get(data.orderId) as
-        | { student_id: number }
-        | undefined;
+      const order = await db.queryOne<{ student_id: number }>('SELECT student_id FROM orders WHERE id = ?', [
+        data.orderId,
+      ]);
       if (!order) throw new AppError(404, 'Order not found');
       if (order.student_id !== req.user!.id) throw new AppError(403, 'Not your order');
 
-      const payment = db
-        .prepare('SELECT gateway FROM payments WHERE gateway_order_id = ? AND order_id = ?')
-        .get(data.gatewayOrderId, data.orderId) as { gateway: 'sandbox' | 'razorpay' } | undefined;
+      const payment = await db.queryOne<{ gateway: 'sandbox' | 'razorpay' }>(
+        'SELECT gateway FROM payments WHERE gateway_order_id = ? AND order_id = ?',
+        [data.gatewayOrderId, data.orderId]
+      );
 
       if (!payment) throw new AppError(404, 'Payment session not found');
 
@@ -276,7 +297,7 @@ export function createPaymentsRouter(
       });
 
       if (!valid) {
-        recordAuditLog(db, {
+        await recordAuditLog(db, {
           actorUserId: req.user!.id,
           actorRole: 'student',
           action: 'INVALID_PAYMENT_SIGNATURE_ATTEMPT',
@@ -287,7 +308,7 @@ export function createPaymentsRouter(
         throw new AppError(400, 'Payment cryptographic verification failed', 'INVALID_PAYMENT_SIGNATURE');
       }
 
-      const result = markOrderPaymentVerified({
+      const result = await markOrderPaymentVerified({
         orderId: data.orderId,
         gatewayOrderId: data.gatewayOrderId,
         gatewayPaymentId: data.gatewayPaymentId,
@@ -296,46 +317,52 @@ export function createPaymentsRouter(
       });
 
       if (!result.alreadyPaid) {
-        sendPostPaymentNotifications(data.orderId);
+        await sendPostPaymentNotifications(data.orderId);
       }
 
       res.json({
         verified: true,
         duplicateFlagged: result.duplicatePaymentFlagged,
-        order: loadFullOrder(db, data.orderId),
+        order: await loadFullOrder(db, data.orderId),
       });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/fail', requireAuth, requireRole('student'), (req, res, next) => {
+  router.post('/fail', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       const data = failSchema.parse(req.body);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(data.orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [data.orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (Number(order.student_id) !== req.user!.id) throw new AppError(403, 'Not your order');
 
-      withTransaction(db, () => {
-        db.prepare(`
+      await db.transaction(async (tx) => {
+        await tx.execute(
+          `
           UPDATE payments
           SET status = 'failed', failure_reason = ?, updated_at = datetime('now')
           WHERE gateway_order_id = ? AND order_id = ? AND status IN ('created', 'processing')
-        `).run(data.reason ?? 'Cancelled or failed during checkout', data.gatewayOrderId, data.orderId);
+        `,
+          [data.reason ?? 'Cancelled or failed during checkout', data.gatewayOrderId, data.orderId]
+        );
 
         if (order.status === 'payment_processing') {
           assertValidTransition('payment_processing', 'awaiting_payment');
-          db.prepare("UPDATE orders SET status = 'awaiting_payment', updated_at = datetime('now') WHERE id = ?").run(
-            data.orderId
-          );
-          db.prepare(`
+          await tx.execute("UPDATE orders SET status = 'awaiting_payment', updated_at = datetime('now') WHERE id = ?", [
+            data.orderId,
+          ]);
+          await tx.execute(
+            `
             INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
             VALUES (?, 'payment_processing', 'awaiting_payment', ?, ?)
-          `).run(data.orderId, req.user!.id, data.reason ?? 'Payment did not complete — ready to retry');
+          `,
+            [data.orderId, req.user!.id, data.reason ?? 'Payment did not complete — ready to retry']
+          );
         }
       });
 
-      res.json({ order: loadFullOrder(db, data.orderId) });
+      res.json({ order: await loadFullOrder(db, data.orderId) });
     } catch (err) {
       next(err);
     }
@@ -344,23 +371,24 @@ export function createPaymentsRouter(
   router.post('/orders/:orderId/reconcile', requireAuth, async (req, res, next) => {
     try {
       const orderId = Number(req.params.orderId);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (req.user!.role === 'student' && Number(order.student_id) !== req.user!.id) {
         throw new AppError(403, 'Not your order');
       }
 
-      const latest = db
-        .prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1')
-        .get(orderId) as Record<string, unknown> | undefined;
+      const latest = await db.queryOne<Record<string, unknown>>(
+        'SELECT * FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1',
+        [orderId]
+      );
 
       if (!latest) {
-        res.json({ reconciled: false, order: loadFullOrder(db, orderId) });
+        res.json({ reconciled: false, order: await loadFullOrder(db, orderId) });
         return;
       }
 
       if (latest.status === 'paid') {
-        res.json({ reconciled: true, order: loadFullOrder(db, orderId) });
+        res.json({ reconciled: true, order: await loadFullOrder(db, orderId) });
         return;
       }
 
@@ -370,46 +398,48 @@ export function createPaymentsRouter(
       );
 
       if (check.paid && check.gatewayPaymentId) {
-        const result = markOrderPaymentVerified({
+        const result = await markOrderPaymentVerified({
           orderId,
           gatewayOrderId: String(latest.gateway_order_id),
           gatewayPaymentId: check.gatewayPaymentId,
           viaWebhook: false,
           actorUserId: req.user!.id,
         });
-        if (!result.alreadyPaid) sendPostPaymentNotifications(orderId);
+        if (!result.alreadyPaid) await sendPostPaymentNotifications(orderId);
       }
 
-      res.json({ reconciled: check.paid, gatewayStatus: check.status, order: loadFullOrder(db, orderId) });
+      res.json({ reconciled: check.paid, gatewayStatus: check.status, order: await loadFullOrder(db, orderId) });
     } catch (err) {
       next(err);
     }
   });
 
-  // Sandbox Test Checkout endpoint (ONLY works when PAYMENT_GATEWAY=sandbox)
-  router.post('/sandbox/complete', requireAuth, requireRole('student'), (req, res, next) => {
+  router.post('/sandbox/complete', requireAuth, requireRole('student'), async (req, res, next) => {
     try {
       if (env.paymentGateway !== 'sandbox') {
         throw new AppError(403, 'Sandbox simulator is disabled in live Razorpay mode');
       }
 
       const data = sandboxSimulateSchema.parse(req.body);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(data.orderId) as Record<string, unknown> | undefined;
+      const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [data.orderId]);
       if (!order) throw new AppError(404, 'Order not found');
       if (Number(order.student_id) !== req.user!.id) throw new AppError(403, 'Not your order');
 
       if (data.outcome === 'fail') {
-        db.prepare(`
+        await db.execute(
+          `
           UPDATE payments SET status = 'failed', failure_reason = 'Simulated UPI decline (Sandbox)', updated_at = datetime('now')
           WHERE gateway_order_id = ? AND order_id = ?
-        `).run(data.gatewayOrderId, data.orderId);
+        `,
+          [data.gatewayOrderId, data.orderId]
+        );
 
         if (order.status === 'payment_processing') {
-          db.prepare("UPDATE orders SET status = 'awaiting_payment', updated_at = datetime('now') WHERE id = ?").run(
-            data.orderId
-          );
+          await db.execute("UPDATE orders SET status = 'awaiting_payment', updated_at = datetime('now') WHERE id = ?", [
+            data.orderId,
+          ]);
         }
-        res.json({ outcome: 'failed', order: loadFullOrder(db, data.orderId) });
+        res.json({ outcome: 'failed', order: await loadFullOrder(db, data.orderId) });
         return;
       }
 
@@ -417,31 +447,31 @@ export function createPaymentsRouter(
       const signature = gateway.signSandboxPayload(data.gatewayOrderId, gatewayPaymentId);
 
       if (data.outcome === 'deducted_delayed_webhook') {
-        // Simulate money deducted at bank while browser dropped — background webhook fires 1.5s later!
         setTimeout(() => {
-          try {
-            const resHook = markOrderPaymentVerified({
-              orderId: data.orderId,
-              gatewayOrderId: data.gatewayOrderId,
-              gatewayPaymentId,
-              viaWebhook: true,
-              actorUserId: null,
-            });
-            if (!resHook.alreadyPaid) sendPostPaymentNotifications(data.orderId);
-          } catch (err) {
-            console.error('[Sandbox Delayed Webhook Error]', err);
-          }
+          void (async () => {
+            try {
+              const resHook = await markOrderPaymentVerified({
+                orderId: data.orderId,
+                gatewayOrderId: data.gatewayOrderId,
+                gatewayPaymentId,
+                viaWebhook: true,
+                actorUserId: null,
+              });
+              if (!resHook.alreadyPaid) await sendPostPaymentNotifications(data.orderId);
+            } catch (err) {
+              console.error('[Sandbox Delayed Webhook Error]', err);
+            }
+          })();
         }, 1500);
 
         res.json({
           outcome: 'delayed_webhook_pending',
           message: 'Simulated bank debit succeeded while redirect dropped; backend webhook will reconcile within ~2 seconds.',
-          order: loadFullOrder(db, data.orderId),
+          order: await loadFullOrder(db, data.orderId),
         });
         return;
       }
 
-      // Return signed payload so client completes normal `/verify` cryptographic check
       res.json({
         outcome: 'signed',
         gatewayOrderId: data.gatewayOrderId,
@@ -453,8 +483,7 @@ export function createPaymentsRouter(
     }
   });
 
-  // Gateway Webhooks (server-to-server, verified via raw body HMAC signature!)
-  router.post('/webhook/:provider', (req, res, next) => {
+  router.post('/webhook/:provider', async (req, res, next) => {
     try {
       const provider = req.params.provider === 'razorpay' ? 'razorpay' : 'sandbox';
       const rawBody = (req as unknown as { rawBody?: string }).rawBody ?? JSON.stringify(req.body);
@@ -477,19 +506,20 @@ export function createPaymentsRouter(
         const gwOrderId = String(entity?.order_id ?? payload.gatewayOrderId ?? '');
         const gwPayId = String(entity?.id ?? payload.gatewayPaymentId ?? '');
 
-        const pmt = db.prepare('SELECT order_id FROM payments WHERE gateway_order_id = ?').get(gwOrderId) as
-          | { order_id: number }
-          | undefined;
+        const pmt = await db.queryOne<{ order_id: number }>(
+          'SELECT order_id FROM payments WHERE gateway_order_id = ?',
+          [gwOrderId]
+        );
 
         if (pmt && gwPayId) {
-          const result = markOrderPaymentVerified({
+          const result = await markOrderPaymentVerified({
             orderId: pmt.order_id,
             gatewayOrderId: gwOrderId,
             gatewayPaymentId: gwPayId,
             viaWebhook: true,
             actorUserId: null,
           });
-          if (!result.alreadyPaid) sendPostPaymentNotifications(pmt.order_id);
+          if (!result.alreadyPaid) await sendPostPaymentNotifications(pmt.order_id);
         }
       }
 
@@ -507,7 +537,7 @@ export function createPaymentsRouter(
       try {
         const orderId = Number(req.params.orderId);
         const data = refundSchema.parse(req.body ?? {});
-        const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+        const order = await db.queryOne<Record<string, unknown>>('SELECT * FROM orders WHERE id = ?', [orderId]);
         if (!order) throw new AppError(404, 'Order not found');
         if (req.user!.role === 'shopkeeper' && Number(order.shop_id) !== req.user!.shopId) {
           throw new AppError(403, 'Order does not belong to your shop');
@@ -518,9 +548,10 @@ export function createPaymentsRouter(
           throw new AppError(409, `Order in status "${currentStatus}" cannot be refunded`);
         }
 
-        const paidRecord = db
-          .prepare("SELECT * FROM payments WHERE order_id = ? AND status IN ('paid', 'refund_pending') ORDER BY id DESC LIMIT 1")
-          .get(orderId) as Record<string, unknown> | undefined;
+        const paidRecord = await db.queryOne<Record<string, unknown>>(
+          "SELECT * FROM payments WHERE order_id = ? AND status IN ('paid', 'refund_pending') ORDER BY id DESC LIMIT 1",
+          [orderId]
+        );
 
         if (!paidRecord || !paidRecord.gateway_payment_id) {
           throw new AppError(404, 'No verified payment record found to refund');
@@ -533,25 +564,33 @@ export function createPaymentsRouter(
           reason: data.reason,
         });
 
-        withTransaction(db, () => {
+        await db.transaction(async (tx) => {
           if (currentStatus !== 'refund_pending') {
             assertValidTransition(currentStatus, 'refund_pending');
           }
           assertValidTransition('refund_pending', 'refunded');
 
-          db.prepare(`
+          await tx.execute(
+            `
             UPDATE payments
             SET status = 'refunded', refund_id = ?, refund_reason = ?, updated_at = datetime('now')
             WHERE id = ?
-          `).run(refundRes.refundId, data.reason, Number(paidRecord.id));
+          `,
+            [refundRes.refundId, data.reason, Number(paidRecord.id)]
+          );
 
-          db.prepare("UPDATE orders SET status = 'refunded', updated_at = datetime('now') WHERE id = ?").run(orderId);
-          db.prepare(`
+          await tx.execute("UPDATE orders SET status = 'refunded', updated_at = datetime('now') WHERE id = ?", [
+            orderId,
+          ]);
+          await tx.execute(
+            `
             INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
             VALUES (?, ?, 'refunded', ?, ?)
-          `).run(orderId, currentStatus, req.user!.id, `Refunded (${refundRes.refundId}): ${data.reason}`);
+          `,
+            [orderId, currentStatus, req.user!.id, `Refunded (${refundRes.refundId}): ${data.reason}`]
+          );
 
-          recordAuditLog(db, {
+          await recordAuditLog(tx, {
             actorUserId: req.user!.id,
             actorRole: req.user!.role,
             action: 'ORDER_REFUNDED',
@@ -562,7 +601,7 @@ export function createPaymentsRouter(
           });
         });
 
-        notifications.notifyUser({
+        await notifications.notifyUser({
           userId: Number(order.student_id),
           orderId,
           type: 'order_refunded',
@@ -571,7 +610,7 @@ export function createPaymentsRouter(
           sendEmail: true,
         });
 
-        res.json({ order: loadFullOrder(db, orderId) });
+        res.json({ order: await loadFullOrder(db, orderId) });
       } catch (err) {
         next(err);
       }
@@ -580,4 +619,3 @@ export function createPaymentsRouter(
 
   return router;
 }
-

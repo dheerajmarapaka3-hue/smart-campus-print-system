@@ -4,8 +4,9 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from './db/database.js';
 import type { EnvConfig } from './config/env.js';
+import type { StorageProvider } from './storage/storageProvider.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
@@ -22,22 +23,37 @@ export interface AppContext {
   notifications: NotificationService;
 }
 
-export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
+export function createApp(db: DbClient, env: EnvConfig, storageProvider: StorageProvider): AppContext {
   const app = express();
+
+  // Required behind reverse proxies (Render, Railway, Fly, Cloudflare) for accurate rate-limiting IP
+  app.set('trust proxy', 1);
 
   app.use(
     helmet({
       crossOriginResourcePolicy: { policy: 'cross-origin' },
     })
   );
+
+  const allowedOrigins = env.frontendOrigin
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
   app.use(
     cors({
-      origin: env.frontendOrigin.split(',').map((s) => s.trim()),
+      origin: (origin, cb) => {
+        if (!origin) return cb(null, true);
+        const normalized = origin.replace(/\/+$/, '');
+        if (allowedOrigins.includes('*') || allowedOrigins.includes(normalized)) {
+          return cb(null, true);
+        }
+        return cb(new Error('Not allowed by CORS policy'));
+      },
       credentials: true,
     })
   );
 
-  // Capture rawBody for cryptographic webhook signature verification
   app.use(
     express.json({
       limit: '2mb',
@@ -70,18 +86,19 @@ export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
     );
   }
 
-  fs.mkdirSync(env.storageRoot, { recursive: true });
-
   const { requireAuth, requireRole } = createAuthMiddleware(db, env);
   const notifications = new NotificationService(db, env);
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     try {
-      const check = db.prepare('SELECT 1 as ok').get() as { ok: number };
+      const check = await db.queryOne<{ ok: number }>('SELECT 1 as ok');
       res.json({
-        status: check?.ok === 1 ? 'ok' : 'degraded',
+        status: Number(check?.ok) === 1 ? 'ok' : 'degraded',
         paymentGatewayMode: env.paymentGateway,
         environment: env.nodeEnv,
+        databaseDialect: db.dialect,
+        storageKind: storageProvider.kind,
+        demoAccountsEnabled: env.seedDemoAccounts && env.nodeEnv !== 'production',
       });
     } catch {
       res.status(503).json({ status: 'unavailable' });
@@ -92,7 +109,13 @@ export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
   app.use('/api/notifications', createNotificationRouter(db, notifications, requireAuth));
   app.use('/api/events', createNotificationRouter(db, notifications, requireAuth));
 
-  const { uploadsRouter, filesRouter } = createUploadsRouter(db, env, requireAuth, requireRole);
+  const { uploadsRouter, filesRouter } = createUploadsRouter(
+    db,
+    env,
+    storageProvider,
+    requireAuth,
+    requireRole
+  );
   app.use('/api/uploads', uploadsRouter);
   app.use('/api/files', filesRouter);
 
@@ -107,7 +130,7 @@ export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
 
   const { studentOrdersRouter, shopkeeperOrdersRouter } = createOrdersRouter(
     db,
-    env,
+    storageProvider,
     notifications,
     requireAuth,
     requireRole
@@ -121,7 +144,6 @@ export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
   app.use('/api/admin', adminRouter);
   app.use('/api/complaints', complaintsRouter);
 
-  // Serve built frontend in production deployment
   const frontendDist = path.resolve(process.cwd(), '../frontend/dist');
   if (env.nodeEnv === 'production' && fs.existsSync(frontendDist)) {
     app.use(express.static(frontendDist));
@@ -136,4 +158,3 @@ export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
 
   return { app, notifications };
 }
-

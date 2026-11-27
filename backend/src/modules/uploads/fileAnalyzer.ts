@@ -39,7 +39,7 @@ export interface AnalyzedFileResult {
   detectedPagesOrSlides: number | null;
   analysisStatus: 'analyzed' | 'estimated' | 'manual_required' | 'failed';
   analysisNote: string;
-  convertedPdfKey: string | null;
+  convertedPdfLocalPath: string | null;
   previewData: Record<string, unknown>;
 }
 
@@ -183,7 +183,7 @@ function classifyPaperDimensions(widthPts: number, heightPts: number): string {
 
 export async function analyzeUploadedFile(params: {
   absoluteFilePath: string;
-  storageRoot: string;
+  tempWorkDir: string;
   originalFilename: string;
   libreOfficePath: string;
 }): Promise<AnalyzedFileResult> {
@@ -257,7 +257,7 @@ export async function analyzeUploadedFile(params: {
       detectedPagesOrSlides: pageCount,
       analysisStatus: 'analyzed',
       analysisNote: `Verified PDF (${pageCount} ${pageCount === 1 ? 'page' : 'pages'}, ${detectedPaper} layout)`,
-      convertedPdfKey: null,
+      convertedPdfLocalPath: null,
       previewData: {
         kind: 'pdf',
         pageCount,
@@ -293,7 +293,7 @@ export async function analyzeUploadedFile(params: {
       analysisNote: lowResolution
         ? `Image ${width}×${height}px — Low resolution warning: may look blurry on full A4.`
         : `Image ${width}×${height}px (${width >= height ? 'Landscape' : 'Portrait'})`,
-      convertedPdfKey: null,
+      convertedPdfLocalPath: null,
       previewData: {
         kind: 'image',
         width,
@@ -306,23 +306,22 @@ export async function analyzeUploadedFile(params: {
 
   // 3. Word Analysis (.docx / .doc)
   if (category === 'word') {
-    const convertedRelDir = 'converted';
     const convertedAbs = await tryLibreOfficeConversion(
       params.absoluteFilePath,
-      path.join(params.storageRoot, convertedRelDir),
+      params.tempWorkDir,
       params.libreOfficePath
     );
 
-    let convertedKey: string | null = null;
+    let convertedPdfLocalPath: string | null = null;
     let exactPages: number | null = null;
     if (convertedAbs) {
       try {
         const pdfBuf = fs.readFileSync(convertedAbs);
         const pdfDoc = await PDFDocument.load(pdfBuf);
         exactPages = pdfDoc.getPageCount();
-        convertedKey = path.posix.join(convertedRelDir, path.basename(convertedAbs));
+        convertedPdfLocalPath = convertedAbs;
       } catch {
-        convertedKey = null;
+        convertedPdfLocalPath = null;
       }
     }
 
@@ -374,7 +373,7 @@ export async function analyzeUploadedFile(params: {
         analysisNote: isExact
           ? `Converted DOCX to PDF (${estimatedPages} pages). Note: Word fonts may slightly alter pagination.`
           : `Estimated ~${estimatedPages} pages (${wordCount} words). Shopkeeper will verify exact page count before payment.`,
-        convertedPdfKey: convertedKey,
+        convertedPdfLocalPath,
         previewData: {
           kind: 'word',
           wordCount,
@@ -397,10 +396,10 @@ export async function analyzeUploadedFile(params: {
       analysisNote: exactPages
         ? `Converted legacy .doc to PDF (${exactPages} pages)`
         : 'Legacy .doc file cannot be auto-counted accurately without LibreOffice. Shopkeeper will inspect and confirm pages.',
-      convertedPdfKey: convertedKey,
+      convertedPdfLocalPath,
       previewData: {
         kind: 'word',
-        convertedToPdf: Boolean(convertedKey),
+        convertedToPdf: Boolean(convertedPdfLocalPath),
         legacyDoc: true,
       },
     };
@@ -408,13 +407,12 @@ export async function analyzeUploadedFile(params: {
 
   // 4. PowerPoint Analysis (.pptx / .ppt)
   if (category === 'presentation') {
-    const convertedRelDir = 'converted';
     const convertedAbs = await tryLibreOfficeConversion(
       params.absoluteFilePath,
-      path.join(params.storageRoot, convertedRelDir),
+      params.tempWorkDir,
       params.libreOfficePath
     );
-    const convertedKey = convertedAbs ? path.posix.join(convertedRelDir, path.basename(convertedAbs)) : null;
+    const convertedPdfLocalPath = convertedAbs ?? null;
 
     if (ext === 'pptx') {
       let zip: JSZip;
@@ -458,11 +456,11 @@ export async function analyzeUploadedFile(params: {
         detectedPagesOrSlides: slideCount,
         analysisStatus: 'analyzed',
         analysisNote: `Detected ${slideCount} ${slideCount === 1 ? 'slide' : 'slides'}. Choose "Slides per Sheet" to adjust page count.`,
-        convertedPdfKey: convertedKey,
+        convertedPdfLocalPath,
         previewData: {
           kind: 'presentation',
           slideCount,
-          convertedToPdf: Boolean(convertedKey),
+          convertedToPdf: Boolean(convertedPdfLocalPath),
           slidePreviews,
         },
       };
@@ -476,8 +474,8 @@ export async function analyzeUploadedFile(params: {
       detectedPagesOrSlides: null,
       analysisStatus: 'manual_required',
       analysisNote: 'Legacy .ppt format — shopkeeper will verify exact slide count before payment.',
-      convertedPdfKey: convertedKey,
-      previewData: { kind: 'presentation', legacyPpt: true, convertedToPdf: Boolean(convertedKey) },
+      convertedPdfLocalPath,
+      previewData: { kind: 'presentation', legacyPpt: true, convertedToPdf: Boolean(convertedPdfLocalPath) },
     };
   }
 
@@ -525,13 +523,12 @@ export async function analyzeUploadedFile(params: {
       estPages += sheetNames.length - 5;
     }
 
-    const convertedRelDir = 'converted';
     const convertedAbs = await tryLibreOfficeConversion(
       params.absoluteFilePath,
-      path.join(params.storageRoot, convertedRelDir),
+      params.tempWorkDir,
       params.libreOfficePath
     );
-    const convertedKey = convertedAbs ? path.posix.join(convertedRelDir, path.basename(convertedAbs)) : null;
+    const convertedPdfLocalPath = convertedAbs ?? null;
 
     return {
       extension: ext,
@@ -540,15 +537,16 @@ export async function analyzeUploadedFile(params: {
       sha256,
       detectedPagesOrSlides: Math.max(1, estPages),
       analysisStatus: 'estimated',
-      analysisNote: `Spreadsheet (${sheetNames.length} sheet${sheetNames.length > 1 ? 's' : ''}${hiddenSheets.length ? `, ${hiddenSheets.length} hidden` : ''
-        }). Wide tables may split across pages—shopkeeper will verify final pages.`,
-      convertedPdfKey: convertedKey,
+      analysisNote: `Spreadsheet (${sheetNames.length} sheet${sheetNames.length > 1 ? 's' : ''}${
+        hiddenSheets.length ? `, ${hiddenSheets.length} hidden` : ''
+      }). Wide tables may split across pages—shopkeeper will verify final pages.`,
+      convertedPdfLocalPath,
       previewData: {
         kind: 'spreadsheet',
         sheetNames,
         hiddenSheets,
         previews,
-        convertedToPdf: Boolean(convertedKey),
+        convertedToPdf: Boolean(convertedPdfLocalPath),
       },
     };
   }
@@ -558,9 +556,9 @@ export async function analyzeUploadedFile(params: {
   const cleanText =
     ext === 'rtf'
       ? rawText
-        .replace(/\\[a-z]+\d* ?/gi, '')
-        .replace(/[{}]/g, '')
-        .trim()
+          .replace(/\\[a-z]+\d* ?/gi, '')
+          .replace(/[{}]/g, '')
+          .trim()
       : rawText;
   const lines = cleanText.split(/\r?\n/);
   const estimatedPages = Math.max(1, Math.ceil(lines.length / 45));
@@ -573,7 +571,7 @@ export async function analyzeUploadedFile(params: {
     detectedPagesOrSlides: estimatedPages,
     analysisStatus: 'estimated',
     analysisNote: `Text document (~${estimatedPages} estimated ${estimatedPages === 1 ? 'page' : 'pages'}, ${lines.length} lines)`,
-    convertedPdfKey: null,
+    convertedPdfLocalPath: null,
     previewData: {
       kind: 'text',
       lineCount: lines.length,

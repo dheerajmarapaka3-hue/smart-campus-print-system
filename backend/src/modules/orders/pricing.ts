@@ -1,5 +1,8 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbQueryExecutor } from '../../db/database.js';
 import { AppError } from '../../middleware/errorHandler.js';
+
+export const DEFAULT_PRINT_PAGE_PAISE = 300; // ₹3.00 per printed page
+export const DEFAULT_BINDING_PAISE = 4000; // ₹40.00 per bound document
 
 export interface FilePrintConfigInput {
   colorMode: string;
@@ -16,6 +19,8 @@ export interface FilePrintConfigInput {
 export interface CalculatedItemPrice {
   effectiveSourcePages: number;
   printableSidesCount: number;
+  totalPrintedPages: number;
+  bindingCount: number;
   unitPagePaise: number;
   bindingPaisePerCopy: number;
   specialPaisePerCopy: number;
@@ -65,20 +70,21 @@ export function countSelectedPages(pageRange: string, totalPages: number): numbe
   return Math.max(1, selected.size);
 }
 
-export function validateLiveShopAvailability(
-  db: DatabaseSync,
+export async function validateLiveShopAvailability(
+  db: DbQueryExecutor,
   shopId: number,
   config: FilePrintConfigInput
-): void {
-  const services = db
-    .prepare('SELECT category, option_key, display_name, is_available, unavailable_reason FROM shop_services WHERE shop_id = ?')
-    .all(shopId) as Array<{
+): Promise<void> {
+  const services = await db.queryAll<{
     category: string;
     option_key: string;
     display_name: string;
     is_available: number;
     unavailable_reason: string | null;
-  }>;
+  }>(
+    'SELECT category, option_key, display_name, is_available, unavailable_reason FROM shop_services WHERE shop_id = ?',
+    [shopId]
+  );
 
   const findService = (category: string, key: string) =>
     services.find((s) => s.category === category && s.option_key === key);
@@ -99,7 +105,7 @@ export function validateLiveShopAvailability(
     if (!svc) {
       throw new AppError(400, `${label} "${key}" is not supported by this shop.`, 'SERVICE_NOT_SUPPORTED');
     }
-    if (svc.is_available !== 1) {
+    if (Number(svc.is_available) !== 1) {
       throw new AppError(
         409,
         `${svc.display_name} is currently unavailable${svc.unavailable_reason ? `: ${svc.unavailable_reason}` : '.'}`,
@@ -110,86 +116,97 @@ export function validateLiveShopAvailability(
   }
 }
 
-export function calculateFilePrintPrice(
-  db: DatabaseSync,
+export async function calculateFilePrintPrice(
+  db: DbQueryExecutor,
   shopId: number,
   sourcePageCount: number,
   fileCategory: string,
   config: FilePrintConfigInput
-): CalculatedItemPrice {
+): Promise<CalculatedItemPrice> {
   const safeTotalPages = Math.max(1, sourcePageCount);
   const selectedSourcePages =
     fileCategory === 'image' ? 1 : countSelectedPages(config.pageRange, safeTotalPages);
 
+  // Printed page count calculation: double-sided printing still charges strictly per printed page,
+  // never halving to physical sheets or doubling. Presentations divide by slides-per-sheet if > 1.
   const slidesPerSheet = fileCategory === 'presentation' ? Math.max(1, config.slidesPerSheet) : 1;
   const printableSidesCount = Math.max(1, Math.ceil(selectedSourcePages / slidesPerSheet));
+  const totalPrintedPages = printableSidesCount * config.copies;
 
-  const pageRule = db
-    .prepare(`
-      SELECT unit_price_paise FROM pricing_rules
-      WHERE shop_id = ? AND rule_type = 'print_page'
-        AND color_mode = ? AND print_sides = ? AND paper_size = ?
-      LIMIT 1
-    `)
-    .get(shopId, config.colorMode, config.printSides, config.paperSize) as { unit_price_paise: number } | undefined;
+  const pageRule = await db.queryOne<{ unit_price_paise: number }>(
+    `
+    SELECT unit_price_paise FROM pricing_rules
+    WHERE shop_id = ? AND rule_type = 'print_page'
+      AND color_mode = ? AND print_sides = ? AND paper_size = ?
+    LIMIT 1
+  `,
+    [shopId, config.colorMode, config.printSides, config.paperSize]
+  );
 
   const fallbackPageRule =
     pageRule ??
-    (db
-      .prepare(`
-        SELECT unit_price_paise FROM pricing_rules
-        WHERE shop_id = ? AND rule_type = 'print_page'
-          AND color_mode = ? AND print_sides = ?
-        LIMIT 1
-      `)
-      .get(shopId, config.colorMode, config.printSides) as { unit_price_paise: number } | undefined);
+    (await db.queryOne<{ unit_price_paise: number }>(
+      `
+      SELECT unit_price_paise FROM pricing_rules
+      WHERE shop_id = ? AND rule_type = 'print_page'
+        AND color_mode = ? AND print_sides = ?
+      LIMIT 1
+    `,
+      [shopId, config.colorMode, config.printSides]
+    ));
 
-  const unitPagePaise = fallbackPageRule?.unit_price_paise ?? 100;
+  const unitPagePaise = Number(fallbackPageRule?.unit_price_paise ?? DEFAULT_PRINT_PAGE_PAISE);
 
   let bindingPaisePerCopy = 0;
+  let bindingCount = 0;
   if (config.bindingType && config.bindingType !== 'none') {
-    const bindRule = db
-      .prepare(`
-        SELECT unit_price_paise FROM pricing_rules
-        WHERE shop_id = ? AND rule_type = 'binding' AND binding_type = ?
-        LIMIT 1
-      `)
-      .get(shopId, config.bindingType) as { unit_price_paise: number } | undefined;
-    bindingPaisePerCopy = bindRule?.unit_price_paise ?? 0;
+    const bindRule = await db.queryOne<{ unit_price_paise: number }>(
+      `
+      SELECT unit_price_paise FROM pricing_rules
+      WHERE shop_id = ? AND rule_type = 'binding' AND binding_type = ?
+      LIMIT 1
+    `,
+      [shopId, config.bindingType]
+    );
+    bindingPaisePerCopy = Number(bindRule?.unit_price_paise ?? DEFAULT_BINDING_PAISE);
+    bindingCount = config.copies;
   }
 
   let specialPaisePerCopy = 0;
   if (config.photoOption === 'photo_paper') {
-    const photoRule = db
-      .prepare(`
-        SELECT unit_price_paise FROM pricing_rules
-        WHERE shop_id = ? AND rule_type = 'special' AND special_key = 'photo_print'
-        LIMIT 1
-      `)
-      .get(shopId) as { unit_price_paise: number } | undefined;
-    specialPaisePerCopy = photoRule?.unit_price_paise ?? 0;
+    const photoRule = await db.queryOne<{ unit_price_paise: number }>(
+      `
+      SELECT unit_price_paise FROM pricing_rules
+      WHERE shop_id = ? AND rule_type = 'special' AND special_key = 'photo_print'
+      LIMIT 1
+    `,
+      [shopId]
+    );
+    specialPaisePerCopy = Number(photoRule?.unit_price_paise ?? 0);
   }
 
-  const pagesCost = printableSidesCount * unitPagePaise * config.copies;
-  const bindingCost = bindingPaisePerCopy * config.copies;
+  const pagesCost = totalPrintedPages * unitPagePaise;
+  const bindingCost = bindingPaisePerCopy * bindingCount;
   const specialCost = specialPaisePerCopy * config.copies;
   const itemTotalPaise = pagesCost + bindingCost + specialCost;
 
   const breakdownParts = [
-    `${printableSidesCount} printable page${printableSidesCount > 1 ? 's' : ''} × ${config.copies} cop${
-      config.copies > 1 ? 'ies' : 'y'
-    } @ ₹${(unitPagePaise / 100).toFixed(2)}`,
+    `${totalPrintedPages} printed page${totalPrintedPages > 1 ? 's' : ''} × ₹${(unitPagePaise / 100).toFixed(2)}`,
   ];
   if (bindingCost > 0) {
-    breakdownParts.push(`${config.bindingType} binding ₹${(bindingCost / 100).toFixed(2)}`);
+    breakdownParts.push(
+      `${bindingCount} binding${bindingCount > 1 ? 's' : ''} × ₹${(bindingPaisePerCopy / 100).toFixed(2)}`
+    );
   }
   if (specialCost > 0) {
-    breakdownParts.push(`Photo paper ₹${(specialCost / 100).toFixed(2)}`);
+    breakdownParts.push(`Photo add-on ₹${(specialCost / 100).toFixed(2)}`);
   }
 
   return {
     effectiveSourcePages: selectedSourcePages,
     printableSidesCount,
+    totalPrintedPages,
+    bindingCount,
     unitPagePaise,
     bindingPaisePerCopy,
     specialPaisePerCopy,
@@ -197,4 +214,3 @@ export function calculateFilePrintPrice(
     breakdownText: breakdownParts.join(' + '),
   };
 }
-

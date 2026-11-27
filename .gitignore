@@ -6,5 +6,6 @@ build/
 backend/data/
 backend/storage/
 *.log
+*.tsbuildinfo
 .DS_Store
 

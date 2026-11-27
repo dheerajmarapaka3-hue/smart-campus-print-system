@@ -12,7 +12,7 @@
    cp .env.example .env
    npm run dev
    ```
-   - Automatically initializes `data/campus_print.db` (SQLite with WAL + Foreign Keys), runs SQL migrations, and seeds HITAM campus, default shop, sample placeholder configurable rates, and demo accounts (dev-only seed).
+   - Automatically initializes `data/campus_print.db` (SQLite locally, or PostgreSQL when `DATABASE_URL` is configured), runs migrations, and seeds HITAM campus, default shop, standard `₹3/page` + `₹40/binding` rates, and dev-only demo accounts when `NODE_ENV=development`.
 2. **Frontend:**
    ```bash
    cd frontend
@@ -36,7 +36,7 @@
 
 Before letting students pay real money at HITAM:
 1. Sit with the HITAM Xerox shopkeeper and verify exact supported paper sizes, binding types, and photo services in **Shopkeeper -> Services & Pricing**.
-2. Replace all **Placeholder** prices with real HITAM shop rates and confirm `is_placeholder` clears.
+2. Verify standard shop pricing (`₹3.00` per printed page, `₹40.00` per bound document) and any additional shop options in **Shopkeeper -> Services & Pricing**.
 3. Verify shop opening hours, after-hours `Closed` policy, and counter printer workflow with 5–10 test orders alongside the shopkeeper.
 4. Connect Razorpay Test Keys -> verify end-to-end payment + webhook + refund -> switch to Razorpay Live Keys only after test sign-off.
 5. Pilot with one class section (20–30 students) for 3–5 days, measure counter wait-time reduction and shopkeeper feedback, then open campus-wide.

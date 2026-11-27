@@ -1,91 +1,85 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import type { EnvConfig } from '../config/env.js';
+import type { DbClient } from '../db/database.js';
+import type { StorageProvider } from '../storage/storageProvider.js';
 import type { NotificationService } from '../modules/notifications/notification.service.js';
 
-export function runMaintenancePass(
-  db: DatabaseSync,
-  env: EnvConfig,
+export async function runMaintenancePass(
+  db: DbClient,
+  storageProvider: StorageProvider,
   notifications?: NotificationService
-): { expiredUnpaidOrders: number; purgedStagedUploads: number; purgedOrderFiles: number } {
+): Promise<{ expiredUnpaidOrders: number; purgedStagedUploads: number; purgedOrderFiles: number }> {
   // 1. Auto-expire stale awaiting_payment orders past payment_expires_at
-  const expiredOrders = db
-    .prepare(`
-      SELECT id, order_number, student_id
-      FROM orders
-      WHERE status = 'awaiting_payment'
-        AND payment_expires_at IS NOT NULL
-        AND payment_expires_at <= datetime('now')
-    `)
-    .all() as Array<{ id: number; order_number: string; student_id: number }>;
+  const expiredOrders = await db.queryAll<{ id: number; order_number: string; student_id: number }>(`
+    SELECT id, order_number, student_id
+    FROM orders
+    WHERE status = 'awaiting_payment'
+      AND payment_expires_at IS NOT NULL
+      AND payment_expires_at <= datetime('now')
+  `);
 
   for (const ord of expiredOrders) {
-    db.prepare("UPDATE orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?").run(ord.id);
-    db.prepare(`
+    await db.execute("UPDATE orders SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?", [ord.id]);
+    await db.execute(
+      `
       INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, note)
       VALUES (?, 'awaiting_payment', 'cancelled', NULL, 'Payment window expired automatically')
-    `).run(ord.id);
+    `,
+      [ord.id]
+    );
 
-    notifications?.notifyUser({
-      userId: ord.student_id,
-      orderId: ord.id,
-      type: 'order_expired',
-      title: `Order ${ord.order_number} Expired`,
-      message: 'Payment was not completed before the deadline, so this order was cancelled automatically.',
-    });
+    if (notifications) {
+      await notifications.notifyUser({
+        userId: ord.student_id,
+        orderId: ord.id,
+        type: 'order_expired',
+        title: `Order ${ord.order_number} Expired`,
+        message: 'Payment was not completed before the deadline, so this order was cancelled automatically.',
+      });
+    }
   }
 
   // 2. Purge expired staged uploads
-  const expiredStaged = db
-    .prepare("SELECT id, storage_key, converted_pdf_key FROM staged_uploads WHERE expires_at <= datetime('now')")
-    .all() as Array<{ id: number; storage_key: string; converted_pdf_key: string | null }>;
+  const expiredStaged = await db.queryAll<{
+    id: number;
+    storage_key: string;
+    converted_pdf_key: string | null;
+  }>("SELECT id, storage_key, converted_pdf_key FROM staged_uploads WHERE expires_at <= datetime('now')");
 
   for (const item of expiredStaged) {
     for (const rel of [item.storage_key, item.converted_pdf_key]) {
       if (!rel) continue;
-      const abs = path.resolve(env.storageRoot, rel);
-      if (abs.startsWith(env.storageRoot) && fs.existsSync(abs)) {
-        try {
-          fs.unlinkSync(abs);
-        } catch {
-          // Ignore file delete lock
-        }
-      }
+      await storageProvider.deleteObject(rel).catch(() => {});
     }
-    db.prepare('DELETE FROM staged_uploads WHERE id = ?').run(item.id);
+    await db.execute('DELETE FROM staged_uploads WHERE id = ?', [item.id]);
   }
 
   // 3. Purge private document files for completed/rejected/cancelled/refunded orders past retention window
-  const settings = db
-    .prepare('SELECT default_retention_days FROM platform_settings WHERE id = 1')
-    .get() as { default_retention_days: number } | undefined;
-  const retentionDays = settings?.default_retention_days ?? 14;
+  const settings = await db.queryOne<{ default_retention_days: number }>(
+    'SELECT default_retention_days FROM platform_settings WHERE id = 1'
+  );
+  const retentionDays = Number(settings?.default_retention_days ?? 14);
 
-  const purgeableFiles = db
-    .prepare(`
-      SELECT f.id, f.storage_key, f.converted_pdf_key
-      FROM order_files f
-      JOIN orders o ON o.id = f.order_id
-      WHERE f.files_purged_at IS NULL
-        AND o.status IN ('completed', 'rejected', 'cancelled', 'refunded')
-        AND o.updated_at <= datetime('now', '-' || ? || ' days')
-    `)
-    .all(retentionDays) as Array<{ id: number; storage_key: string; converted_pdf_key: string | null }>;
+  const purgeableFiles = await db.queryAll<{
+    id: number;
+    storage_key: string;
+    converted_pdf_key: string | null;
+  }>(
+    `
+    SELECT f.id, f.storage_key, f.converted_pdf_key
+    FROM order_files f
+    JOIN orders o ON o.id = f.order_id
+    WHERE f.files_purged_at IS NULL
+      AND o.status IN ('completed', 'rejected', 'cancelled', 'refunded')
+      AND o.updated_at <= datetime('now', '-' || ? || ' days')
+  `,
+    [retentionDays]
+  );
 
   for (const file of purgeableFiles) {
     for (const rel of [file.storage_key, file.converted_pdf_key]) {
       if (!rel) continue;
-      const abs = path.resolve(env.storageRoot, rel);
-      if (abs.startsWith(env.storageRoot) && fs.existsSync(abs)) {
-        try {
-          fs.unlinkSync(abs);
-        } catch {
-          // Ignore
-        }
-      }
+      await storageProvider.deleteObject(rel).catch(() => {});
     }
-    db.prepare("UPDATE order_files SET files_purged_at = datetime('now') WHERE id = ?").run(file.id);
+    await db.execute("UPDATE order_files SET files_purged_at = datetime('now') WHERE id = ?", [file.id]);
   }
 
   return {
@@ -94,4 +88,3 @@ export function runMaintenancePass(
     purgedOrderFiles: purgeableFiles.length,
   };
 }
-

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Printer } from 'lucide-react';
 import { apiFetch } from '../../api/client';
@@ -12,6 +12,17 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [demoEnabled, setDemoEnabled] = useState(false);
+
+  useEffect(() => {
+    apiFetch<{ demoAccountsEnabled?: boolean }>('/health')
+      .then((res) => {
+        setDemoEnabled(Boolean(res.demoAccountsEnabled));
+      })
+      .catch(() => {
+        setDemoEnabled(false);
+      });
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,7 +69,7 @@ export function LoginPage() {
           </div>
           <h1 style={{ margin: 0, fontSize: '1.45rem' }}>HITAM Smart Campus Print</h1>
           <p style={{ margin: '6px 0 0', color: '#475569', fontSize: '0.92rem' }}>
-            Upload documents anywhere, review prices upfront, pay after shop approval, and collect without queues.
+            Upload documents anywhere, review prices upfront (₹3/page, ₹40/binding), pay after shop approval, and collect without queues.
           </p>
         </div>
 
@@ -107,25 +118,27 @@ export function LoginPage() {
           </div>
         </form>
 
-        <div className="card card-pad" style={{ fontSize: '0.82rem', background: '#f8fafc' }}>
-          <div style={{ fontWeight: 600, marginBottom: 8, color: '#334155' }}>
-            Development / Testing Quick Fill (Seeded Local Accounts):
+        {demoEnabled && (
+          <div className="card card-pad" style={{ fontSize: '0.82rem', background: '#f8fafc' }}>
+            <div style={{ fontWeight: 600, marginBottom: 8, color: '#334155' }}>
+              Development Quick Fill (Disabled Automatically in Production):
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('student@hitam.org')}>
+                Student (Aarav)
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('student2@hitam.org')}>
+                Student 2 (Sneha)
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('shop@hitam.org')}>
+                Shopkeeper Counter
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('admin@hitam.org')}>
+                Platform Admin
+              </button>
+            </div>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('student@hitam.org')}>
-              Student (Aarav)
-            </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('student2@hitam.org')}>
-              Student 2 (Sneha)
-            </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('shop@hitam.org')}>
-              Shopkeeper Counter
-            </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => quickFill('admin@hitam.org')}>
-              Platform Admin
-            </button>
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

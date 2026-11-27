@@ -1,7 +1,7 @@
 # Phase 2 — Requirements Finalization
 ## Smart Campus Print Management System (Initial Campus: HITAM)
 
-> **Important Note on Configurable Rates & Services:** Actual HITAM Xerox shop pricing and exact hardware capabilities have not yet been collected from the counter. All rates and optional services are modeled as configurable database records marked clearly as placeholders until real shop data is entered.
+> **Confirmed Standard Pricing:** ₹3.00 per printed page (based on printed page count regardless of single or double-sided layout) and ₹40.00 per bound document (optional). Shopkeepers retain the ability to review and confirm or adjust final order prices with an explanation note before payment.
 
 ---
 

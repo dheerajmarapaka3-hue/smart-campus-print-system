@@ -1,6 +1,6 @@
 import type { Response } from 'express';
 import nodemailer from 'nodemailer';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DbClient } from '../../db/database.js';
 import type { EnvConfig } from '../../config/env.js';
 
 interface SseClient {
@@ -14,7 +14,7 @@ export class NotificationService {
   private clients = new Set<SseClient>();
   private transporter: nodemailer.Transporter | null = null;
 
-  constructor(private readonly db: DatabaseSync, private readonly env: EnvConfig) {
+  constructor(private readonly db: DbClient, private readonly env: EnvConfig) {
     if (env.smtpHost && env.smtpUser && env.smtpPass) {
       this.transporter = nodemailer.createTransport({
         host: env.smtpHost,
@@ -71,25 +71,26 @@ export class NotificationService {
     }
   }
 
-  notifyUser(params: {
+  async notifyUser(params: {
     userId: number;
     orderId?: number | null;
     type: string;
     title: string;
     message: string;
     sendEmail?: boolean;
-  }): number {
-    const result = this.db
-      .prepare(`
-        INSERT INTO notifications (user_id, order_id, type, title, message, is_read)
-        VALUES (?, ?, ?, ?, ?, 0)
-      `)
-      .run(params.userId, params.orderId ?? null, params.type, params.title, params.message);
+  }): Promise<number> {
+    const notificationId = await this.db.insert(
+      `
+      INSERT INTO notifications (user_id, order_id, type, title, message, is_read)
+      VALUES (?, ?, ?, ?, ?, 0)
+    `,
+      [params.userId, params.orderId ?? null, params.type, params.title, params.message]
+    );
 
-    const notificationId = Number(result.lastInsertRowid);
-    const created = this.db
-      .prepare('SELECT id, user_id, order_id, type, title, message, is_read, created_at FROM notifications WHERE id = ?')
-      .get(notificationId);
+    const created = await this.db.queryOne(
+      'SELECT id, user_id, order_id, type, title, message, is_read, created_at FROM notifications WHERE id = ?',
+      [notificationId]
+    );
 
     this.emitToUser(params.userId, 'notification', created);
     if (params.orderId) {
@@ -97,25 +98,26 @@ export class NotificationService {
     }
 
     if (params.sendEmail) {
-      this.dispatchEmailAsync(params.userId, params.title, params.message);
+      void this.dispatchEmailAsync(params.userId, params.title, params.message);
     }
 
     return notificationId;
   }
 
-  notifyShopkeepers(params: {
+  async notifyShopkeepers(params: {
     shopId: number;
     orderId?: number | null;
     type: string;
     title: string;
     message: string;
-  }): void {
-    const staff = this.db
-      .prepare('SELECT user_id FROM shopkeepers WHERE shop_id = ? AND is_active = 1')
-      .all(params.shopId) as Array<{ user_id: number }>;
+  }): Promise<void> {
+    const staff = await this.db.queryAll<{ user_id: number }>(
+      'SELECT user_id FROM shopkeepers WHERE shop_id = ? AND is_active = 1',
+      [params.shopId]
+    );
 
     for (const member of staff) {
-      this.notifyUser({
+      await this.notifyUser({
         userId: member.user_id,
         orderId: params.orderId ?? null,
         type: params.type,
@@ -131,29 +133,27 @@ export class NotificationService {
     });
   }
 
-  private dispatchEmailAsync(userId: number, subject: string, body: string): void {
-    const user = this.db.prepare('SELECT email FROM users WHERE id = ?').get(userId) as
-      | { email: string }
-      | undefined;
-    if (!user) return;
+  private async dispatchEmailAsync(userId: number, subject: string, body: string): Promise<void> {
+    try {
+      const user = await this.db.queryOne<{ email: string }>('SELECT email FROM users WHERE id = ?', [userId]);
+      if (!user) return;
 
-    if (!this.transporter) {
-      if (this.env.nodeEnv !== 'test') {
-        console.log(`[Email Fallback Log] To: ${user.email} | Subject: ${subject} | Message: ${body}`);
+      if (!this.transporter) {
+        if (this.env.nodeEnv !== 'test') {
+          console.log(`[Email Fallback Log] To: ${user.email} | Subject: ${subject}`);
+        }
+        return;
       }
-      return;
-    }
 
-    void this.transporter
-      .sendMail({
+      await this.transporter.sendMail({
         from: this.env.smtpFrom,
         to: user.email,
         subject: `[HITAM Campus Print] ${subject}`,
         text: body,
-      })
-      .catch((err) => {
-        console.warn('[Email Delivery Warning] Non-blocking email error:', err?.message ?? err);
       });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn('[Email Delivery Warning] Non-blocking email error:', message);
+    }
   }
 }
-

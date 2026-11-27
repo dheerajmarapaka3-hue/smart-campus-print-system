@@ -488,9 +488,13 @@ export function ShopkeeperDashboard() {
       {/* Main Content */}
       {tab === 'services' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {hasPlaceholderRates && (
+          {hasPlaceholderRates ? (
             <div className="alert alert-warning">
-              <strong>Placeholder Pricing Active:</strong> Update the rates below with actual HITAM Xerox shop pricing before live launch. Saving any rate automatically marks it as confirmed shop pricing.
+              <strong>Custom Adjustable Rates Present:</strong> Review and save any remaining placeholder rules below.
+            </div>
+          ) : (
+            <div className="alert alert-info">
+              <strong>Standard Shop Rates Active:</strong> Default pricing is ₹3.00 per printed page (single/double-sided) and ₹40.00 per binding. You can adjust individual rules below anytime.
             </div>
           )}
 
