@@ -1,0 +1,139 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import type { DatabaseSync } from 'node:sqlite';
+import type { EnvConfig } from './config/env.js';
+import { createAuthMiddleware } from './middleware/auth.js';
+import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
+import { createAuthRouter } from './modules/auth/auth.routes.js';
+import { NotificationService } from './modules/notifications/notification.service.js';
+import { createNotificationRouter } from './modules/notifications/notification.routes.js';
+import { createUploadsRouter } from './modules/uploads/uploads.routes.js';
+import { createShopsRouter } from './modules/shops/shops.routes.js';
+import { createOrdersRouter } from './modules/orders/orders.routes.js';
+import { createPaymentsRouter } from './modules/payments/payments.routes.js';
+import { createAdminRouter } from './modules/admin/admin.routes.js';
+
+export interface AppContext {
+  app: express.Express;
+  notifications: NotificationService;
+}
+
+export function createApp(db: DatabaseSync, env: EnvConfig): AppContext {
+  const app = express();
+
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    })
+  );
+  app.use(
+    cors({
+      origin: env.frontendOrigin.split(',').map((s) => s.trim()),
+      credentials: true,
+    })
+  );
+
+  // Capture rawBody for cryptographic webhook signature verification
+  app.use(
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as unknown as { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
+
+  if (env.nodeEnv !== 'test') {
+    app.use(
+      '/api/auth/login',
+      rateLimit({
+        windowMs: 15 * 60 * 1000,
+        max: 40,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { error: 'Too many login attempts. Please wait a few minutes.' },
+      })
+    );
+    app.use(
+      '/api/uploads',
+      rateLimit({
+        windowMs: 5 * 60 * 1000,
+        max: 100,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { error: 'Upload rate limit reached temporarily. Please wait a moment.' },
+      })
+    );
+  }
+
+  fs.mkdirSync(env.storageRoot, { recursive: true });
+
+  const { requireAuth, requireRole } = createAuthMiddleware(db, env);
+  const notifications = new NotificationService(db, env);
+
+  app.get('/api/health', (_req, res) => {
+    try {
+      const check = db.prepare('SELECT 1 as ok').get() as { ok: number };
+      res.json({
+        status: check?.ok === 1 ? 'ok' : 'degraded',
+        paymentGatewayMode: env.paymentGateway,
+        environment: env.nodeEnv,
+      });
+    } catch {
+      res.status(503).json({ status: 'unavailable' });
+    }
+  });
+
+  app.use('/api/auth', createAuthRouter(db, env, requireAuth));
+  app.use('/api/notifications', createNotificationRouter(db, notifications, requireAuth));
+  app.use('/api/events', createNotificationRouter(db, notifications, requireAuth));
+
+  const { uploadsRouter, filesRouter } = createUploadsRouter(db, env, requireAuth, requireRole);
+  app.use('/api/uploads', uploadsRouter);
+  app.use('/api/files', filesRouter);
+
+  const { publicShopsRouter, shopkeeperControlRouter } = createShopsRouter(
+    db,
+    notifications,
+    requireAuth,
+    requireRole
+  );
+  app.use('/api/shops', publicShopsRouter);
+  app.use('/api/shopkeeper/shop', shopkeeperControlRouter);
+
+  const { studentOrdersRouter, shopkeeperOrdersRouter } = createOrdersRouter(
+    db,
+    env,
+    notifications,
+    requireAuth,
+    requireRole
+  );
+  app.use('/api/orders', studentOrdersRouter);
+  app.use('/api/shopkeeper/orders', shopkeeperOrdersRouter);
+
+  app.use('/api/payments', createPaymentsRouter(db, env, notifications, requireAuth, requireRole));
+
+  const { adminRouter, complaintsRouter } = createAdminRouter(db, notifications, requireAuth, requireRole);
+  app.use('/api/admin', adminRouter);
+  app.use('/api/complaints', complaintsRouter);
+
+  // Serve built frontend in production deployment
+  const frontendDist = path.resolve(process.cwd(), '../frontend/dist');
+  if (env.nodeEnv === 'production' && fs.existsSync(frontendDist)) {
+    app.use(express.static(frontendDist));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) return next();
+      res.sendFile(path.join(frontendDist, 'index.html'));
+    });
+  }
+
+  app.use('/api', notFoundHandler);
+  app.use(errorHandler);
+
+  return { app, notifications };
+}
+
